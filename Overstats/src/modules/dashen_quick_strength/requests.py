@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from ...constants.rank_queues import standard_card_role, normalize_rank_role
+
 import asyncio
 from dataclasses import dataclass
 import datetime as dt
@@ -70,10 +72,7 @@ def extract_match_entries(payload: Any, *preferred_keys: str) -> List[Dict[str, 
 
 
 def normalize_role_type(role_type: Any) -> str:
-    normalized = str(role_type or "").strip().lower()
-    if normalized == "support":
-        return "healer"
-    return normalized
+    return normalize_rank_role(role_type) or ""
 
 
 def _match_begin_ts(match: Dict[str, Any]) -> int:
@@ -209,7 +208,7 @@ class DashenQuickStrengthRequests:
                 rows = [item for item in list(guide_count_data or []) if isinstance(item, dict)]
                 payloads.append((logical_season, rows))
                 for item in rows:
-                    role_type = normalize_role_type(item.get("roleType"))
+                    role_type = standard_card_role(item)
                     if role_type:
                         observed_roles.add(role_type)
                         if role_type == required_role_type:

@@ -369,6 +369,87 @@ async def _get_summary_match_lists_with_fight(
     return all_matches
 
 
+async def _fetch_weather_season_matches(
+    runtime: SummaryRuntime, customer_token: str, *, logical_season: int | None = None,
+) -> List[Dict[str, Any]]:
+    """Fetch only the selected current season, without a date cutoff or prior-season fallback."""
+    if logical_season is None:
+        logical_season = int(runtime.dashen.season)
+    request_season = None if logical_season == runtime.dashen.get_live_dashen_season() else logical_season
+
+    async def fetch_mode(mode: str, fight: bool) -> List[Dict[str, Any]]:
+        rows, seen = [], set()
+        page = 1
+        batch_size = FIGHT_PAGE_BATCH if fight else runtime.dashen.SUMMARY_NORMAL_PAGE_BATCH
+        while True:
+            method = dashen_api_client.fight_query_match_list if fight else dashen_api_client.query_match_list
+            payloads = await asyncio.gather(*(
+                runtime.dashen._run_summary_request(method(
+                    customer_token, game_mode=mode, page=page + offset, season=request_season,
+                )) for offset in range(batch_size)
+            ))
+            batch_has_data = False
+            added = 0
+            for payload in payloads:
+                if not isinstance(payload, dict) or payload.get("code") != 0:
+                    raise ValueError("Season match page failed")
+                entries = _extract_match_entries(payload, "matchList", "recentMatchList")
+                batch_has_data |= bool(entries)
+                for match in entries:
+                    item = dict(match)
+                    key = str(item.get("matchId") or "")
+                    if not key:
+                        raise ValueError("Season match page has no match identity")
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    item["_dashenSeason"] = logical_season
+                    item["_seasonSummaryMode"] = mode
+                    if fight:
+                        item["gameMode"] = mode
+                        item["_summaryFightOnly"] = True
+                    else:
+                        item.setdefault("gameMode", mode)
+                    rows.append(item)
+                    added += 1
+            if not batch_has_data:
+                return rows
+            if not added:
+                raise ValueError("Season match pagination did not advance")
+            page += batch_size
+
+    lists = await asyncio.gather(fetch_mode("leisure", False), fetch_mode("sport", False),
+                                 *(fetch_mode(mode, True) for mode in ("QuickFight", "LeisureFight", "SportFight")))
+    merged = {}
+    for rows in lists:
+        for row in rows:
+            merged.setdefault(str(row["matchId"]), row)
+    return sorted(merged.values(), key=_summary_match_begin_ts, reverse=True)
+
+
+async def get_current_season_matches(customer_token: str) -> tuple[int, List[Dict[str, Any]]]:
+    runtime = _load_runtime()
+    logical_season = runtime.dashen.get_live_dashen_season()
+    now_ts = time.time()
+    cache_key = (str(customer_token), False, logical_season, "full-season")
+    cached = _WEATHER_MATCH_CACHE.get(cache_key)
+    if cached and cached.get("expiry", 0) > now_ts:
+        return logical_season, [dict(match) for match in cached.get("matches", [])]
+    try:
+        weather_matches = await _fetch_weather_season_matches(runtime, customer_token, logical_season=logical_season)
+    except Exception:
+        # Never label a recent/partial fallback as a complete season.
+        raise ModuleError(error="summary_season_history_unavailable",
+                          message="赛季比赛概览获取不完整，请稍后重试。", status_code=502) from None
+    _WEATHER_MATCH_CACHE[cache_key] = {
+        "expiry": time.time() + SUMMARY_WEATHER_MATCH_CACHE_TTL,
+        "matches": [dict(match) for match in weather_matches],
+    }
+    while len(_WEATHER_MATCH_CACHE) > SUMMARY_WEATHER_MATCH_CACHE_MAX_SIZE:
+        _WEATHER_MATCH_CACHE.pop(next(iter(_WEATHER_MATCH_CACHE)), None)
+    return logical_season, weather_matches
+
+
 async def _get_weather_matches(
     runtime: SummaryRuntime,
     customer_token: str,

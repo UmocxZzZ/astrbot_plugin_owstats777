@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+from ...constants.rank_queues import standard_card_role
+
+import logging
+
 import asyncio
 from contextlib import contextmanager
 import time
@@ -11,7 +15,8 @@ try:
 except ModuleNotFoundError:
     from src.constants.ranks import get_rank_score, raw_rank_score_to_strength, strength_score_to_rank
 
-from .requests import DashenCompetitiveStrengthRequests, get_live_dashen_season, normalize_role_type
+from ..dashen_quick_strength.engine import match_hero_usage
+from .requests import DashenCompetitiveStrengthRequests, get_live_dashen_season
 
 
 DEFAULT_MATCH_LIMIT = 12
@@ -88,7 +93,7 @@ def _build_player_competitive_meta(
     for row in current_payload:
         if not isinstance(row, dict):
             continue
-        role_type = normalize_role_type(row.get("roleType"))
+        role_type = standard_card_role(row)
         score = convert_rank_score(get_rank_score(row.get("lastRankInfo") or row.get("last_rank_info") or {}))
         if role_type and score is not None:
             current_role_scores[role_type] = score
@@ -97,7 +102,7 @@ def _build_player_competitive_meta(
         for row in guide_count_data:
             if not isinstance(row, dict):
                 continue
-            role_type = normalize_role_type(row.get("roleType"))
+            role_type = standard_card_role(row)
             if not role_type or role_type in latest_role_scores:
                 continue
             score = convert_rank_score(get_rank_score(row.get("lastRankInfo") or row.get("last_rank_info") or {}))
@@ -139,14 +144,13 @@ class DashenCompetitiveStrengthEngine:
         @contextmanager
         def stage(name: str):
             started = time.monotonic()
-            print(f"[overstats] competitive-strength trace={trace_id} stage={name} start", flush=True)
+            logging.getLogger("overstats").debug(f"[overstats] competitive-strength trace={trace_id} stage={name} start")
             try:
                 yield
             finally:
                 elapsed = time.monotonic() - started
-                print(
+                logging.getLogger("overstats").debug(
                     f"[overstats] competitive-strength trace={trace_id} stage={name} elapsed_s={elapsed:.3f}",
-                    flush=True,
                 )
 
         match_limit = normalize_limit(limit)
@@ -344,6 +348,7 @@ class DashenCompetitiveStrengthEngine:
             "enemy_scores": list(enemy_scores),
             "team_streak_avg": 0.0,
             "enemy_streak_avg": 0.0,
+            "heroes": match_hero_usage(data, source_match),
             "_used_previous_season_fallback": used_previous_fallback,
         }
 
@@ -363,5 +368,6 @@ class DashenCompetitiveStrengthEngine:
             "enemy_scores": [],
             "team_streak_avg": 0.0,
             "enemy_streak_avg": 0.0,
+            "heroes": match_hero_usage({}, source_match),
             "_used_previous_season_fallback": False,
         }

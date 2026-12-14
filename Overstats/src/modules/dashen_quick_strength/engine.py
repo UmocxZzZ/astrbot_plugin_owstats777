@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+from ...constants.rank_queues import standard_card_role, normalize_rank_role
+
+import logging
+
 import asyncio
 from contextlib import contextmanager
 import time
@@ -22,6 +26,32 @@ DEFAULT_SCORE_LOOKBACK = MAX_SCORE_LOOKBACK
 DEFAULT_STREAK_HISTORY_PAGES = 1
 DEFAULT_MATCH_CONCURRENCY = 4
 
+def match_hero_usage(data: Dict[str, Any], source_match: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Heroes the queried player used in a match, most played first, with their share of match time.
+
+    The detail payload's ``heroList`` carries per-hero time; without it, fall back to the
+    match list's main hero.
+    """
+    heroes: List[Dict[str, Any]] = []
+    game_time = _safe_float((data or {}).get("gameTimeSec"))
+    for item in (data or {}).get("heroList") or []:
+        if not isinstance(item, dict):
+            continue
+        hero_guid = str(item.get("heroId") or item.get("heroGuid") or "").strip()
+        if not hero_guid:
+            continue
+        rate = _safe_float(item.get("useTimeRate"))
+        if rate <= 0 and game_time > 0:
+            rate = _safe_float(item.get("userTimeSec")) / game_time * 100
+        heroes.append({"hero_guid": hero_guid, "time_rate": round(max(0.0, min(100.0, rate)), 1)})
+    heroes.sort(key=lambda hero: hero["time_rate"], reverse=True)
+    if not heroes:
+        fallback = str((source_match or {}).get("heroGuid") or "").strip()
+        if fallback:
+            heroes.append({"hero_guid": fallback, "time_rate": 100.0})
+    return heroes[:3]
+
+
 def normalize_limit(value: Any) -> int:
     try:
         limit = int(value or DEFAULT_MATCH_LIMIT)
@@ -31,10 +61,7 @@ def normalize_limit(value: Any) -> int:
 
 
 def normalize_role_type(role_type: Any) -> str:
-    normalized = str(role_type or "").strip().lower()
-    if normalized == "support":
-        return "healer"
-    return normalized
+    return normalize_rank_role(role_type) or ""
 
 
 def convert_rank_score(score: Any) -> Optional[int]:
@@ -156,7 +183,7 @@ def _build_player_competitive_meta(
     for row in current_payload:
         if not isinstance(row, dict):
             continue
-        role_type = normalize_role_type(row.get("roleType"))
+        role_type = standard_card_role(row)
         score = convert_rank_score(get_rank_score(row.get("lastRankInfo") or row.get("last_rank_info") or {}))
         if role_type and score is not None:
             current_role_scores[role_type] = score
@@ -165,7 +192,7 @@ def _build_player_competitive_meta(
         for row in guide_count_data:
             if not isinstance(row, dict):
                 continue
-            role_type = normalize_role_type(row.get("roleType"))
+            role_type = standard_card_role(row)
             if not role_type or role_type in latest_role_scores:
                 continue
             score = convert_rank_score(get_rank_score(row.get("lastRankInfo") or row.get("last_rank_info") or {}))
@@ -209,14 +236,13 @@ class DashenQuickStrengthEngine:
         @contextmanager
         def stage(name: str):
             started = time.monotonic()
-            print(f"[overstats] quick-strength trace={trace_id} stage={name} start", flush=True)
+            logging.getLogger("overstats").debug(f"[overstats] quick-strength trace={trace_id} stage={name} start")
             try:
                 yield
             finally:
                 elapsed = time.monotonic() - started
-                print(
+                logging.getLogger("overstats").debug(
                     f"[overstats] quick-strength trace={trace_id} stage={name} elapsed_s={elapsed:.3f}",
-                    flush=True,
                 )
 
         match_limit = normalize_limit(limit)
@@ -365,7 +391,7 @@ class DashenQuickStrengthEngine:
                 if not player_token:
                     continue
                 hero_guid = str(player.get("heroGuid") or "").strip()
-                role_type = hero_role_map.get(hero_guid) or normalize_role_type(player.get("roleType"))
+                role_type = hero_role_map.get(hero_guid) or normalize_role_type(player.get("roleType") or player.get("roleGuid"))
                 if not role_type:
                     continue
                 participants.append(
@@ -453,6 +479,7 @@ class DashenQuickStrengthEngine:
             # Temporarily disabled to avoid extra quick-history fanout.
             "team_streak_avg": 0.0,
             "enemy_streak_avg": 0.0,
+            "heroes": match_hero_usage(data, source_match),
             "_used_previous_season_fallback": used_previous_fallback,
         }
 
@@ -470,7 +497,7 @@ class DashenQuickStrengthEngine:
             ).strip()
             if not hero_guid:
                 continue
-            role_type = normalize_role_type(hero.get("roleType"))
+            role_type = normalize_role_type(hero.get("roleType") or hero.get("roleGuid"))
             if role_type:
                 role_map[hero_guid] = role_type
         return role_map
@@ -491,5 +518,6 @@ class DashenQuickStrengthEngine:
             "enemy_scores": [],
             "team_streak_avg": 0.0,
             "enemy_streak_avg": 0.0,
+            "heroes": match_hero_usage({}, source_match),
             "_used_previous_season_fallback": False,
         }

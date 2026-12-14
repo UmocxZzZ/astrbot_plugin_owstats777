@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Sequence
 
 try:
-    from overstats.src.constants.ranks import get_rank_score, get_rank_sub_tier, raw_rank_score_to_icon_level
+    from overstats.src.constants.ranks import get_rank_score, get_rank_sub_tier, rank_info_to_icon_level, stadium_rank_info
     from overstats.src.client.apiclient import DashenAPIClient
     from overstats.src.modules.bnet_search import BnetSearchModule, BnetSearchResult, bnet_search_module
     from overstats.src.modules.dashen_profile import get_live_dashen_season
@@ -12,7 +12,7 @@ try:
     from overstats.src.modules.risk_status import RiskStatus, parse_risk_status
     from overstats.src.modules.season_config import get_dashen_history_start_season
 except ModuleNotFoundError:
-    from src.constants.ranks import get_rank_score, get_rank_sub_tier, raw_rank_score_to_icon_level
+    from src.constants.ranks import get_rank_score, get_rank_sub_tier, rank_info_to_icon_level, stadium_rank_info
     from src.client.apiclient import DashenAPIClient
     from src.modules.bnet_search import BnetSearchModule, BnetSearchResult, bnet_search_module
     from src.modules.dashen_profile import get_live_dashen_season
@@ -20,7 +20,8 @@ except ModuleNotFoundError:
     from src.modules.risk_status import RiskStatus, parse_risk_status
     from src.modules.season_config import get_dashen_history_start_season
 
-from .render import HISTORY_SUBTITLE, RenderedImage, collect_missing_assets, render_rank_history
+from ...constants.rank_queues import RANK_QUEUE_ORDER, rank_card_track, rank_queue_key
+from .render import ensure_season_banners, HISTORY_SUBTITLE, RenderedImage, collect_missing_assets, render_rank_history
 from .requests import (
     DashenRankHistoryQuery,
     DashenRankHistoryRequests,
@@ -31,7 +32,7 @@ from .requests import (
 )
 
 
-ROLE_ORDER = ("tank", "dps", "healer", "open")
+
 
 
 @dataclass(frozen=True)
@@ -72,6 +73,8 @@ class DashenRankHistoryModule:
             end_season=end_season,
         )
         seasons = self._build_season_summaries(raw_seasons, end_season=end_season)
+        if render:
+            await ensure_season_banners(seasons)
         missing_assets = collect_missing_assets(seasons)
 
         full_id = ""
@@ -253,36 +256,44 @@ class DashenRankHistoryModule:
                 for item in list(data.get("heroUseSummaryList") or [])
                 if isinstance(item, dict) and str(item.get("heroGuid") or "").strip()
             ],
-            "roles": self._serialize_roles(list(data.get("roleTypeCountData") or [])),
+            "roles": self._serialize_roles(list(data.get("roleTypeCountData") or []), scope="stadium"),
         }
 
-    def _serialize_roles(self, rows: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        lookup = {str(row.get("roleType") or ""): row for row in rows if isinstance(row, dict)}
+    def _serialize_roles(self, rows: Sequence[Dict[str, Any]], *, scope: str = "preset") -> List[Dict[str, Any]]:
+        def rank_values(info):
+            if scope == "stadium":
+                level, label = stadium_rank_info(info)
+                tier = int(label[-1]) if label[-1].isdigit() else 0
+            else:
+                level = rank_info_to_icon_level(info)
+                tier = self._safe_int(get_rank_sub_tier(info))
+            return {"rank_score": self._safe_int(get_rank_score(info)), "rank_sub_tier": tier, "rank_level": level}
+
+        lookup = {}
+        for row in rows:
+            if isinstance(row, dict):
+                queue, role = rank_card_track(row, scope)
+                if key := rank_queue_key(queue, role):
+                    lookup[key] = (row, queue, role)
         serialized: List[Dict[str, Any]] = []
-        for role_type in ROLE_ORDER:
-            row = lookup.get(role_type)
-            if row is None:
+        for key in RANK_QUEUE_ORDER:
+            if key not in lookup:
                 continue
+            row, queue, role = lookup[key]
             last_rank_info = row.get("lastRankInfo") if isinstance(row.get("lastRankInfo"), dict) else {}
             max_rank_info = row.get("maxRankInfo") if isinstance(row.get("maxRankInfo"), dict) else {}
             match_sum = self._safe_int(row.get("matchSum"))
             win_rate = self._safe_float(row.get("winRate"))
             serialized.append(
                 {
-                    "role_type": role_type,
+                    "queue_type": queue,
+                    "role_type": role,
+                    "queue_key": key,
                     "match_sum": match_sum,
                     "win_rate": win_rate,
                     "win_sum": int(match_sum * win_rate / 100) if match_sum > 0 else 0,
-                    "current": {
-                        "rank_score": self._safe_int(get_rank_score(last_rank_info)),
-                        "rank_sub_tier": self._safe_int(get_rank_sub_tier(last_rank_info)),
-                        "rank_level": raw_rank_score_to_icon_level(get_rank_score(last_rank_info)),
-                    },
-                    "peak": {
-                        "rank_score": self._safe_int(get_rank_score(max_rank_info)),
-                        "rank_sub_tier": self._safe_int(get_rank_sub_tier(max_rank_info)),
-                        "rank_level": raw_rank_score_to_icon_level(get_rank_score(max_rank_info)),
-                    },
+                    "current": rank_values(last_rank_info),
+                    "peak": rank_values(max_rank_info),
                 }
             )
         return serialized

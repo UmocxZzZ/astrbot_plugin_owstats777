@@ -11,7 +11,6 @@ import threading
 import time
 from typing import Any, Dict, List, Optional
 
-import httpx
 
 try:
     from overstats.config import config as app_config
@@ -230,15 +229,26 @@ class DashenMatchModule:
     async def query_match_list(self, query: DashenMatchQuery, *, render: bool = True) -> DashenMatchListOutput:
         query, resolved_bnet = await self._resolve_query(query)
         matches = await self.requests.list_recent_matches(query)
+        if query.filters and not matches:
+            raise ModuleError(error="match_filter_empty", message="近期赛季没有符合条件的对局。", status_code=404)
         full_id = self._display_identity(query, resolved_bnet)
         image = None
         if render:
             risk_status = await self._fetch_player_risk_status(query.customer_token)
             render_kwargs: Dict[str, Any] = {"full_id": full_id}
+            if query.filters:
+                filter_labels = {
+                    "mode": "比赛模式", "map_mode": "地图玩法", "map": "地图",
+                    "role": "职责", "hero": "英雄", "search": "筛选", "sort": "排序",
+                }
+                labels = [f"{label}：{query.filters[key]}" for key, label in filter_labels.items() if query.filters.get(key)]
+                season_scope = "最近两个赛季" if query.include_previous_season else "当前赛季"
+                render_kwargs["footer_lines"] = [" / ".join(labels), f"检索{season_scope}，最多显示 20 场"]
             if risk_status is not None:
                 render_kwargs["risk_status"] = risk_status
             image = render_match_list(matches, **render_kwargs)
         self._store_reply_context(query, resolved_bnet, matches)
+
         return DashenMatchListOutput(
             matches=matches,
             customer_token=query.customer_token,
@@ -333,6 +343,7 @@ class DashenMatchModule:
         query: Optional[DashenMatchQuery] = None,
         customer_token: str = "",
         match_id: str = "",
+        match_mode: str = "",
         index: Optional[int] = None,
         show_all_heroes: bool = False,
         analyze: bool = False,
@@ -357,7 +368,11 @@ class DashenMatchModule:
             except Exception:
                 resolved_query = identity_query
                 resolved_bnet = None
-            detail = await self._get_match_detail_direct(customer_token, match_id)
+            if match_mode:
+                source_match = {"matchId": match_id, "gameMode": match_mode}
+                detail = await self.requests.get_match_detail(customer_token, source_match)
+            else:
+                detail = await self._get_match_detail_direct(customer_token, match_id)
         else:
             if query is None or index is None:
                 raise ModuleError(
@@ -508,6 +523,7 @@ class DashenMatchModule:
         query: Optional[DashenMatchQuery] = None,
         customer_token: str = "",
         match_id: str = "",
+        match_mode: str = "",
         index: Optional[int] = None,
     ) -> DashenMatchRepliesOutput:
         resolved_query: Optional[DashenMatchQuery] = None
@@ -530,7 +546,11 @@ class DashenMatchModule:
             except Exception:
                 resolved_query = identity_query
                 resolved_bnet = None
-            detail = await self._get_match_detail_direct(customer_token, match_id)
+            if match_mode:
+                source_match = {"matchId": match_id, "gameMode": match_mode}
+                detail = await self.requests.get_match_detail(customer_token, source_match)
+            else:
+                detail = await self._get_match_detail_direct(customer_token, match_id)
         else:
             if query is None or index is None:
                 raise ModuleError(
@@ -675,6 +695,10 @@ class DashenMatchModule:
             render=render,
         )
 
+    async def resolve_match_target(self, bnet_id: str) -> str:
+        query, _ = await self._resolve_query(DashenMatchQuery(bnet_id=bnet_id))
+        return query.customer_token
+
     async def _resolve_query(self, query: DashenMatchQuery) -> tuple[DashenMatchQuery, Optional[BnetSearchResult]]:
         if query.customer_token:
             normalized_query = DashenMatchQuery(
@@ -778,6 +802,8 @@ class DashenMatchModule:
                 "customer_token": query.customer_token,
                 "full_id": resolved_bnet.full_id if resolved_bnet else query.bnet_id,
                 "target_count": int(query.target_count),
+                "filters": query.filters,
+                "seasons": list(query.seasons or []),
                 "include_fight": bool(query.include_fight),
                 "include_previous_season": bool(query.include_previous_season),
             },
@@ -838,6 +864,13 @@ class DashenMatchModule:
         return ordered
 
     def _is_competitive_match(self, detail_root: Dict[str, Any], match_kind: str, source_match: Optional[Dict[str, Any]]) -> bool:
+        # Match mode is authoritative: a player can have a rank in a quick match.
+        for value in ((source_match or {}).get("gameMode"), detail_root.get("gameMode")):
+            mode = str(value or "").lower()
+            if any(flag in mode for flag in ("sport", "competitive", "rank")):
+                return True
+            if any(flag in mode for flag in ("quick", "leisure")):
+                return False
         if match_kind == "fight":
             return "sportfight" in str((source_match or {}).get("gameMode") or "").lower()
         for player in list(detail_root.get("teammateList") or []) + list(detail_root.get("enemyList") or []):

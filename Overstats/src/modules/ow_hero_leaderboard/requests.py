@@ -75,8 +75,8 @@ class OWHeroLeaderboardRequests:
         self.headers = dict(headers or REQUEST_HEADERS)
 
     def get_cn_season(self) -> int:
-        raw_value = getattr(app_config, "OW_HERO_LEADERBOARD_CN_SEASON", 2)
-        return int(raw_value or 2)
+        raw_value = getattr(app_config, "OW_HERO_LEADERBOARD_CN_SEASON", 6)
+        return int(raw_value or 6)
 
     def build_cn_targets(self, season: Optional[int] = None) -> tuple[OWHeroLeaderboardTarget, ...]:
         resolved_season = int(season or self.get_cn_season())

@@ -6,6 +6,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path
 import random
@@ -64,16 +65,7 @@ if TYPE_CHECKING:
         from src.db.request_metrics import RequestMetricsRecorder
 
 
-def _safe_print(*args: Any, **kwargs: Any) -> None:
-    """print() wrapper that handles non-ASCII characters on Windows consoles."""
-    try:
-        print(*args, **kwargs)
-    except UnicodeEncodeError:
-        try:
-            msg = " ".join(str(a) for a in args)
-            print(msg.encode("utf-8", errors="replace").decode("utf-8"), **kwargs)
-        except Exception:
-            pass
+_LOGGER = logging.getLogger("overstats")
 
 
 def _getenv(primary: str, fallback: str, default: str) -> str:
@@ -191,7 +183,7 @@ HTTP_LIMITS = httpx.Limits(
 
 INTERNATIONAL_PROXY = CLIENT_CONFIG.international_proxy
 NETEASE_PROXIES = CLIENT_CONFIG.netease_proxies
-REQUEST_LOG_ENABLED = os.getenv("OVERSTATS_DASHEN_LOG_REQUESTS", "1").strip().lower() not in {"0", "false", "no", "off"}
+REQUEST_LOG_ENABLED = os.getenv("OVERSTATS_DASHEN_LOG_REQUESTS", "0").strip().lower() not in {"0", "false", "no", "off"}
 REQUEST_LOG_WINDOW_SECONDS = max(
     0.2,
     float(os.getenv("OVERSTATS_DASHEN_LOG_WINDOW_SECONDS", "1.0") or "1.0"),
@@ -292,11 +284,7 @@ class DashenCredentialPool:
         cooldown_until = now + self._cooldown_seconds
         with self._lock:
             self._cooldowns[credential.name] = cooldown_until
-        _safe_print(
-            "[overstats] dashen credential cooled down "
-            f"account={credential.name} role_id={credential.role_id} "
-            f"cooldown_seconds={int(self._cooldown_seconds)} reason={reason}"
-        )
+        _LOGGER.warning("Dashen credential cooling down for %s s", int(self._cooldown_seconds))
 
 
 def _authenticated_headers(
@@ -443,29 +431,6 @@ def _request_log_url(url: str) -> str:
     except Exception:
         path = str(url or "").split("?", 1)[0]
     return path or "/"
-
-
-def _request_nickname(request_kwargs: Dict[str, Any]) -> str:
-    nickname_keys = (
-        "nickname",
-        "nick_name",
-        "player_name",
-        "playerName",
-        "bnet",
-        "bnet_id",
-        "battletag",
-        "battle_tag",
-        "name",
-    )
-    for container_key in ("params", "json", "data"):
-        container = request_kwargs.get(container_key)
-        if not isinstance(container, dict):
-            continue
-        for key in nickname_keys:
-            value = container.get(key)
-            if value not in (None, ""):
-                return _compact_log_value(value, max_length=80)
-    return ""
 
 
 def _metric_url_for_request(url: str, params: Any = None) -> str:
@@ -705,13 +670,9 @@ class SafeClient:
         slot_kind: str,
         log_context: Optional[str],
     ) -> None:
-        cur_time = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
-        context_suffix = f" {log_context}" if log_context else ""
-        _safe_print(
-            f"[{cur_time}] [{method} Error] "
-            f"route={route.label} slot={slot_kind} attempt={attempt} cost_ms={cost_ms} "
-            f"retry={will_retry} active={self._active_count()}"
-            f"{context_suffix} URL: {_request_log_url(url)} | Error: {type(exc).__name__}({exc})"
+        _LOGGER.warning(
+            "Upstream %s %s | %s %s attempt=%s cost_ms=%s retry=%s error=%s",
+            method, _request_log_url(url), route.label, slot_kind, attempt, cost_ms, will_retry, type(exc).__name__,
         )
 
     def _log_request_start(
@@ -727,15 +688,7 @@ class SafeClient:
         if not REQUEST_LOG_ENABLED:
             return
         now = time.monotonic()
-        start_rps = _record_request_window_sample(_request_started_timestamps, now)
-        cur_time = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
-        context_suffix = f" {log_context}" if log_context else ""
-        _safe_print(
-            f"[{cur_time}] [{method} Start] "
-            f"id={request_id} route={route.label} slot={slot_kind} attempt={attempt} "
-            f"active={self._active_count()} start_rps={start_rps}/{REQUEST_LOG_WINDOW_SECONDS:.1f}s"
-            f"{context_suffix} URL: {_request_log_url(url)}"
-        )
+        _record_request_window_sample(_request_started_timestamps, now)
 
     def _log_request_success(
         self,
@@ -749,22 +702,21 @@ class SafeClient:
         slot_kind: str,
         log_context: Optional[str],
     ) -> None:
+        if response.status_code >= 400:
+            _LOGGER.warning(
+                "Upstream %s %s %s | %s attempt=%s cost_ms=%s",
+                response.status_code, method, _request_log_url(url), route.label, attempt, cost_ms,
+            )
+            return
         if not REQUEST_LOG_ENABLED:
             return
         now = time.monotonic()
-        done_rps = _record_request_window_sample(_request_finished_timestamps, now)
-        start_rps = _current_request_window_count(_request_started_timestamps, now)
-        cur_time = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
-        context_suffix = f" {log_context}" if log_context else ""
-        reason_suffix = ""
-        if response.status_code != 200:
-            reason_suffix = f" reason={json.dumps(_response_failure_reason(response), ensure_ascii=False)}"
-        _safe_print(
-            f"[{cur_time}] [{method} Done] "
-            f"id={request_id} route={route.label} slot={slot_kind} attempt={attempt} status={response.status_code} "
-            f"cost_ms={cost_ms} active={self._active_count()} "
-            f"start_rps={start_rps}/{REQUEST_LOG_WINDOW_SECONDS:.1f}s done_rps={done_rps}/{REQUEST_LOG_WINDOW_SECONDS:.1f}s"
-            f"{context_suffix}{reason_suffix} URL: {_request_log_url(str(response.url))}"
+        done = _record_request_window_sample(_request_finished_timestamps, now)
+        started = _current_request_window_count(_request_started_timestamps, now)
+        _LOGGER.info(
+            "Upstream %s %s %s | cost_ms=%s active=%s started/done=%s/%s in %ss",
+            response.status_code, method, _request_log_url(url), cost_ms,
+            self._active_count(), started, done, REQUEST_LOG_WINDOW_SECONDS,
         )
 
     async def _request_with_retry(
@@ -810,10 +762,6 @@ class SafeClient:
         rate_limit_identity: Optional[str] = None,
         **kwargs: Any,
     ) -> httpx.Response:
-        nickname = _request_nickname(kwargs)
-        if nickname:
-            nickname_context = f"nickname={json.dumps(nickname, ensure_ascii=False)}"
-            log_context = f"{log_context} {nickname_context}" if log_context else nickname_context
         sem, slot_kind = await self._acquire_slot()
         domain_host, domain_limit = _domain_limit_for_url(url)
         domain_sem = get_domain_semaphore(domain_host, domain_limit) if domain_host and domain_limit else None
@@ -977,7 +925,7 @@ class DashenAPIClient:
         try:
             await recorder.enqueue(url, "upstream", success)
         except Exception as exc:
-            _safe_print(f"[overstats] failed to record upstream request metric url={url}: {exc}")
+            _LOGGER.warning("failed to record upstream request metric: %s", type(exc).__name__)
 
     async def _record_player_identity_payload(self, url: str, payload: Any) -> None:
         if not is_database_write_enabled():
@@ -993,12 +941,12 @@ class DashenAPIClient:
             try:
                 await recorder.enqueue(payload)
             except Exception as exc:
-                _safe_print(f"[overstats] failed to enqueue player identity url={url}: {exc}")
+                _LOGGER.warning("failed to enqueue player identity: %s", type(exc).__name__)
             return
         try:
             await record_identity_payload(payload)
         except Exception as exc:
-            _safe_print(f"[overstats] failed to record player identity url={url}: {exc}")
+            _LOGGER.warning("failed to record player identity: %s", type(exc).__name__)
 
     async def _record_match_detail_payload(self, url: str, payload: Any) -> None:
         if not is_database_write_enabled():
@@ -1019,7 +967,7 @@ class DashenAPIClient:
         try:
             await recorder.enqueue(str(url or ""), payload)
         except Exception as exc:
-            _safe_print(f"[overstats] failed to record match detail url={url}: {exc}")
+            _LOGGER.warning("failed to record match detail: %s", type(exc).__name__)
 
     async def request_json(
         self,

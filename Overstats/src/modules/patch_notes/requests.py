@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import asyncio
 import copy
 import datetime as dt
@@ -29,7 +30,8 @@ from ...constants.chara import iter_hero_alias_pairs
 CN_MONTH_URL = "https://ow.blizzard.cn/news/patch-notes/live/{year:04d}/{month:02d}/"
 EN_MONTH_URL = "https://overwatch.blizzard.com/en-us/news/patch-notes/live/{year:04d}/{month:02d}"
 SOURCE_NAMES = {"cn": "国服", "en": "外服"}
-PATCH_TRANSLATION_CACHE_VERSION = "2026-04-translate-v1"
+PATCH_TRANSLATION_CACHE_VERSION = "2026-10-ordered-v3"
+_CALENDAR_CACHE: Dict[tuple[int, int], tuple[float, list[Dict[str, Any]]]] = {}
 SCAN_LIMIT = 12
 HTTP_TIMEOUT = 20.0
 TRANSLATION_TIMEOUT = 300.0
@@ -544,37 +546,8 @@ def _extract_hero_updates(block_html: str, group_title: str = "") -> list[Dict[s
 
 
 def _extract_patch_sections(block_html: str) -> list[Dict[str, Any]]:
-    sections = []
-    for section_block in _extract_div_blocks_by_class(block_html, "PatchNotes-section"):
-        title = _extract_first_patch_field(section_block, "h4", "PatchNotes-sectionTitle")
-        intro_block = _extract_first_block_by_class(section_block, "PatchNotes-sectionDescription")
-        intro = _dedupe_text_items(_extract_paragraphs(intro_block))
-        # Also extract list items as intro content
-        intro.extend(_dedupe_text_items(_extract_list_items(intro_block)))
-        hero_updates = _extract_hero_updates(section_block, group_title=title)
-        map_updates = _extract_map_updates(section_block, section_title=title)
-        general_updates = _extract_general_updates(section_block, section_title=title)
-
-        if hero_updates:
-            section_type = "hero"
-        elif map_updates:
-            section_type = "map"
-        elif intro or general_updates:
-            section_type = "general"
-        else:
-            continue
-
-        sections.append(
-            {
-                "type": section_type,
-                "title": title or "Patch Notes",
-                "intro": intro,
-                "hero_updates": hero_updates,
-                "map_updates": map_updates,
-                "general_updates": general_updates,
-            }
-        )
-    return sections
+    from .parser import parse_sections
+    return parse_sections(block_html)
 
 
 def _flatten_hero_updates(sections: Sequence[Mapping[str, Any]]) -> list[Dict[str, Any]]:
@@ -640,31 +613,31 @@ def _parse_patch_date(date_text: Any) -> Optional[dt.date]:
 
 
 def _build_candidate_text(candidate: Mapping[str, Any]) -> str:
-    lines = [candidate.get("title", ""), candidate.get("section_title", "")]
+    from .parser import iter_entries
+    lines = [candidate.get("title", ""), candidate.get("date_text", "")]
     for section in candidate.get("sections") or []:
         lines.append(section.get("title", ""))
-        lines.extend(section.get("intro") or [])
-
-        for update in section.get("general_updates") or []:
-            lines.append(update.get("title", ""))
-            lines.append(update.get("dev_note", ""))
-            lines.extend(update.get("paragraphs") or [])
-            lines.extend(update.get("bullets") or [])
-
-        for map_update in section.get("map_updates") or []:
-            lines.append(map_update.get("name", ""))
-            lines.append(map_update.get("comparison_label", ""))
-            lines.extend(map_update.get("paragraphs") or [])
-            lines.extend(map_update.get("bullets") or [])
-
-        for hero_update in section.get("hero_updates") or []:
-            lines.append(hero_update.get("name", ""))
-            lines.append(hero_update.get("dev_note", ""))
-            lines.extend(hero_update.get("general_changes") or [])
-            for ability in hero_update.get("abilities") or []:
-                lines.append(ability.get("name", ""))
-                lines.extend(ability.get("changes") or [])
-
+        for kind, item in iter_entries(section):
+            lines.append(item.get("name") or item.get("title") or "")
+            if kind == "hero":
+                order = item.get("order") or ([{"kind": "general", "index": i} for i in range(len(item.get("general_changes") or []))]
+                    + [{"kind": "ability", "index": i} for i in range(len(item.get("abilities") or []))])
+                for entry in order:
+                    if entry["kind"] == "ability":
+                        ability = item["abilities"][entry["index"]]
+                        lines.append(ability.get("name", ""))
+                        lines.extend(ability.get("changes") or [])
+                    elif entry["kind"] == "dev":
+                        lines.append(item.get("dev_note", ""))
+                    else:
+                        lines.append(item["general_changes"][entry["index"]])
+                if not any(entry["kind"] == "dev" for entry in order):
+                    lines.append(item.get("dev_note", ""))
+            else:
+                lines.extend(item.get("paragraphs") or [])
+                lines.extend(item.get("bullets") or [])
+                lines.append(item.get("dev_note", ""))
+                lines.append(item.get("comparison_label", ""))
     return "\n".join(line for line in lines if line)
 
 
@@ -673,15 +646,24 @@ def _build_patch_candidate(source_key: str, month_url: str, block_html: str, blo
     section_title = _extract_first_patch_field(block_html, "h4", "PatchNotes-sectionTitle")
     date_text = _extract_first_patch_field(block_html, "div", "PatchNotes-date") or title
     sections = _extract_patch_sections(block_html)
+    from .parser import raw_text
+    original_text = raw_text(block_html)
     plain_text = _build_candidate_text(
         {
             "title": title,
             "section_title": section_title,
+            "date_text": date_text,
             "sections": sections,
         }
     )
-    if not plain_text:
-        plain_text = _clean_patch_text(block_html)
+    normalized = re.sub(r"\s+", "", plain_text)
+    missing = [line for line in original_text.splitlines() if re.sub(r"\s+", "", line) not in normalized]
+    if missing:
+        sections.append({"type": "general", "title": "其他原文（解析补充）", "intro": [],
+            "hero_updates": [], "map_updates": [], "general_updates": [
+                {"title": "以下原文未能归入已识别条目", "paragraphs": missing, "bullets": [], "dev_note": ""}],
+            "order": [{"kind": "general", "index": 0}]})
+        plain_text += "\n" + "\n".join(missing)
     text_length = len(plain_text)
     bucket = "big" if text_length >= MAJOR_LENGTH_THRESHOLD else "small"
     return {
@@ -698,6 +680,8 @@ def _build_patch_candidate(source_key: str, month_url: str, block_html: str, blo
         "bucket_name": "大更新" if bucket == "big" else "小更新",
         "text": plain_text,
         "html": block_html,
+        "raw_text": original_text,
+        "extraction": {"source_line_count": len(original_text.splitlines()), "recovered_line_count": len(missing)},
         "sections": sections,
         "hero_updates": _flatten_hero_updates(sections),
     }
@@ -855,6 +839,39 @@ def _build_async_client(
     return httpx.AsyncClient(**kwargs)
 
 
+
+def classify_hero_changes(updates):
+    """Conservative interpretation of explicit numeric balance changes."""
+    directions = set()
+    uncertain = False
+    for update in updates:
+        lines = list(update.get("general_changes") or [])
+        lines += [line for ability in update.get("abilities") or [] for line in ability.get("changes") or []]
+        if not lines:
+            uncertain = True
+        for line in lines:
+            text = str(line)
+            match = re.search(r"从?([0-9]+(?:\.[0-9]+)?)\s*[%％秒米点发]*\s*(?:增加|提高|提升|降低|减少|缩短|延长|调整|变更|改)至?为?到?\s*([0-9]+(?:\.[0-9]+)?)", text)
+            if not match or any(word in text for word in ("修复", "错误", "漏洞")) or len(re.findall(r"(?:增加|提高|提升|降低|减少|缩短|延长|调整)(?:至|为|到)", text)) > 1:
+                uncertain = True
+                continue
+            before, after = map(float, match.groups())
+            if before == after:
+                continue
+            prefix = text[:match.start()]
+            lower_is_better = any(word in prefix for word in ("冷却", "装填时间", "换弹时间", "终极技能消耗", "终极技能所需", "散布", "后坐力"))
+            higher_is_better = any(word in prefix for word in ("伤害", "治疗量", "治疗效果", "生命值", "护甲", "护盾", "弹药", "移动速度", "射速", "减伤"))
+            if lower_is_better:
+                directions.add(1 if after < before else -1)
+            elif higher_is_better and not any(word in prefix for word in ("衰减", "自身伤害", "自伤", "受到", "承受")):
+                directions.add(1 if after > before else -1)
+            else:
+                uncertain = True
+    if uncertain or len(directions) != 1:
+        return "调整"
+    return "增强" if 1 in directions else "削弱"
+
+
 class PatchNotesRequests:
     def __init__(
         self,
@@ -888,7 +905,48 @@ class PatchNotesRequests:
             response.raise_for_status()
             return response.text
 
-    async def scan_patch_source(self, source_key: str, *, now_date: Optional[dt.date] = None) -> Dict[str, Optional[Dict[str, Any]]]:
+    async def fetch_patch_calendar(self, start: dt.date, end: dt.date):
+        """Return dated CN live patches only, with bounded requests and monthly cache."""
+        months = []
+        cursor = start.replace(day=1)
+        while cursor <= end:
+            months.append((cursor.year, cursor.month))
+            cursor = (cursor.replace(day=28) + dt.timedelta(days=4)).replace(day=1)
+
+        async def fetch_month(year, month):
+            cached = _CALENDAR_CACHE.get((year, month))
+            if cached and time.time() - cached[0] < 21600:
+                return cached[1], True
+            url = CN_MONTH_URL.format(year=year, month=month)
+            try:
+                page = await asyncio.wait_for(self.fetch_patch_page_html(url, "cn"), timeout=8)
+                blocks = _extract_live_patch_blocks(page)
+                if not blocks:
+                    return (cached[1] if cached else []), False
+                events = []
+                for i, block in enumerate(blocks):
+                    candidate = _build_patch_candidate("cn", url, block, i)
+                    if candidate.get("date"):
+                        events.append({"date": candidate["date"].isoformat(), "title": candidate.get("title", "版本更新"), "url": url, "hero_updates": candidate.get("hero_updates") or []})
+                _CALENDAR_CACHE[(year, month)] = (time.time(), events)
+                return events, True
+            except Exception:
+                return (cached[1] if cached else []), False
+
+        results = await asyncio.gather(*(fetch_month(y, m) for y, m in months))
+        events = {}
+        for rows, _ in results:
+            for event in rows:
+                if start.isoformat() <= event["date"] <= end.isoformat():
+                    if event["date"] not in events:
+                        events[event["date"]] = dict(event, hero_updates=list(event.get("hero_updates") or []))
+                    else:
+                        for update in event.get("hero_updates") or []:
+                            if update not in events[event["date"]]["hero_updates"]:
+                                events[event["date"]]["hero_updates"].append(update)
+        return sorted(events.values(), key=lambda event: event["date"]), all(ok for _, ok in results)
+
+    async def scan_patch_source(self, source_key: str, *, now_date: Optional[dt.date] = None, requested_kind: str | None = None) -> Dict[str, Optional[Dict[str, Any]]]:
         slots: Dict[str, Optional[Dict[str, Any]]] = {"latest": None, "small": None, "big": None}
         current_date = now_date or self.today_factory()
         for year, month in _iter_recent_months(now_date=current_date):
@@ -896,7 +954,7 @@ class PatchNotesRequests:
             try:
                 page_html = await self.fetch_patch_page_html(month_url, source_key)
             except Exception as exc:
-                print(f"[overstats] patch_notes fetch failed: source={source_key} url={month_url} error={type(exc).__name__}: {exc}")
+                logging.getLogger("overstats").error(f"patch_notes fetch failed: source={source_key}", exc_info=exc, extra={"file_only": True})
                 continue
             blocks = _extract_live_patch_blocks(page_html)
             if not blocks:
@@ -909,15 +967,19 @@ class PatchNotesRequests:
                     slots["latest"] = candidate
                 if slots[candidate["bucket"]] is None:
                     slots[candidate["bucket"]] = candidate
+                if requested_kind and slots.get(requested_kind):
+                    return slots
                 if slots["latest"] and slots["small"] and slots["big"]:
                     return slots
         return slots
 
-    async def scan_sources(self, *, now_date: Optional[dt.date] = None) -> tuple[Dict[str, Any], Dict[str, Any]]:
-        cn_slots, en_slots = await asyncio.gather(
-            self.scan_patch_source("cn", now_date=now_date),
-            self.scan_patch_source("en", now_date=now_date),
-        )
+    async def scan_sources(self, *, now_date=None, requested_kind=None):
+        async def bounded(source):
+            try:
+                return await asyncio.wait_for(self.scan_patch_source(source, now_date=now_date, requested_kind=requested_kind), timeout=30)
+            except asyncio.TimeoutError:
+                return {"latest": None, "small": None, "big": None}
+        cn_slots, en_slots = await asyncio.gather(bounded("cn"), bounded("en"))
         return cn_slots, en_slots
 
     async def translate_patch_candidate(self, candidate: Mapping[str, Any]) -> tuple[Dict[str, Any], bool]:
@@ -1010,7 +1072,7 @@ class PatchNotesRequests:
             failures = await asyncio.gather(*(run(image_url) for image_url in normalized_urls), return_exceptions=True)
             for image_url, failure in zip(normalized_urls, failures):
                 if isinstance(failure, Exception):
-                    print(f"[overstats] patch_notes image cache failed: url={image_url} error={type(failure).__name__}: {failure}")
+                    logging.getLogger("overstats").error("patch_notes image cache failed:", exc_info=failure, extra={"file_only": True})
         return results
 
     async def _cache_single_image(self, client: httpx.AsyncClient, image_url: str, asset_dir: Path) -> Optional[Path]:

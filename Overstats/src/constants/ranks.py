@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import re
 from typing import Any, Mapping, Optional
 
 
-# Dashen keeps the original rank ids for the eight existing ranks and uses 8
-# for Emerald.  The id therefore is not the display/sort order.
+# Rank buckets retain the original ids and use 8 for Emerald. These ids
+# are not the display order or necessarily the rankScore hundreds digit:
+# observed Dashen Emerald scores are 445..449, not 895..899.
 RANK_ORDER = (
     "Bronze",
     "Silver",
@@ -127,9 +129,31 @@ def canonical_rank_name(value: Any) -> str:
     return _RANK_NAME_ALIASES.get(text.casefold(), text)
 
 
+def display_rank_label(value):
+    text = str(value or "").replace("\u200c", "").strip()
+    if "".join(text.casefold().split()) in {"none0", "none", "unranked0"}:
+        return RANK_LABELS_CN["Unranked"]
+    return text
+
+
 def rank_name_cn(value: Any) -> str:
     canonical = canonical_rank_name(value)
     return RANK_LABELS_CN.get(canonical, str(value or "").strip())
+
+
+_STADIUM_NAMES = ("菜鸟", "新秀", "斗士", "精英", "专家", "全明星", "传奇")
+
+
+def stadium_rank(label: Any) -> tuple[int, str]:
+    """Return the Stadium icon level and localized label for a rank name."""
+    value = str(label or "").replace("\u200c", "").strip()
+    english = ("Bronze", "Silver", "Gold", "Platinum", "Diamond", "Master", "Grandmaster")
+    base = re.sub(r"\d+\s*$", "", value).strip()
+    canonical = canonical_rank_name(base)
+    for level, (cn, en) in enumerate(zip(_STADIUM_NAMES, english), 1):
+        if base == cn or canonical == en:
+            return level, cn + value[len(base):].lstrip()
+    return 0, value or "—"
 
 
 def get_rank_score(rank_info: Mapping[str, Any] | None, default: Any = 0) -> Any:
@@ -147,7 +171,8 @@ def get_rank_sub_tier(rank_info: Mapping[str, Any] | None, default: Any = "") ->
     for key in ("rankSubTier", "rank_sub_tier"):
         if key in rank_info and rank_info.get(key) not in (None, ""):
             return rank_info.get(key)
-    return default
+    parts = raw_rank_score_parts(get_rank_score(rank_info))
+    return parts[1] if parts else default
 
 
 def get_rank_name(rank_info: Mapping[str, Any] | None, default: Any = "") -> Any:
@@ -159,6 +184,34 @@ def get_rank_name(rank_info: Mapping[str, Any] | None, default: Any = "") -> Any
     return default
 
 
+def is_unranked_placeholder(info):
+    name = str(get_rank_name(info) or "").strip().casefold()
+    tier = str(get_rank_sub_tier(info)).strip()
+    return (name in {"", "none", "unranked"} and tier == "0"
+            and not _safe_int(get_rank_score(info)))
+
+
+def stadium_rank_info(info: Mapping[str, Any] | None) -> tuple[int, str]:
+    """Stadium uses its own seven icons and does not include Emerald."""
+    if is_unranked_placeholder(info):
+        return 0, "未定级"
+    level, label = stadium_rank(get_rank_name(info))
+    score = _safe_int(get_rank_score(info)) or 0
+    tier = _safe_int(get_rank_sub_tier(info)) or 0
+    if 1000 <= score < 5000:
+        tier = tier or (5 - score % 500 // 100)
+        if not level and score >= 4500:
+            return 0, f"巅峰{tier}"
+        level = level or (score - 1000) // 500 + 1
+    if not level and 95 <= score % 100 <= 99 and 0 <= score // 100 <= 6:
+        level = score // 100 + 1
+    if not level:
+        return 0, "未定级"
+    if label and label[-1].isdigit():
+        return level, label
+    return level, _STADIUM_NAMES[level - 1] + (str(tier) if 1 <= tier <= 5 else "")
+
+
 def rank_name_to_icon_level(value: Any) -> int:
     return RANK_NAME_TO_ICON_LEVEL.get(canonical_rank_name(value), 0)
 
@@ -168,6 +221,10 @@ def raw_rank_score_parts(value: Any) -> Optional[tuple[int, int]]:
     score = _safe_int(value)
     if score is None or score <= 0:
         return None
+    # Emerald was inserted between Platinum (395..399) and Diamond
+    # (495..499). Normalize its compact score to our appended bucket id.
+    if 445 <= score <= 449:
+        return 8, 450 - score
     raw_rank_id, suffix = divmod(score, 100)
     if raw_rank_id not in RAW_RANK_ID_TO_NAME or not 95 <= suffix <= 99:
         return None
@@ -268,6 +325,8 @@ __all__ = [
     "raw_rank_score_parts",
     "raw_rank_score_to_icon_level",
     "raw_rank_score_to_strength",
+    "stadium_rank",
+    "stadium_rank_info",
     "strength_score_rank_name",
     "strength_score_to_icon_level",
     "strength_score_to_rank",

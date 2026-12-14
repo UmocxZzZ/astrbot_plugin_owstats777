@@ -1,6 +1,7 @@
 from .requests import QueryToolRequests
 from .service import (
     QueryToolModule,
+    start_query_tool_asset_warmup,
     ensure_query_tool_assets,
     get_cached_asset_path,
     get_query_tool_asset_dir,
@@ -13,6 +14,7 @@ from .service import (
 
 __all__ = [
     "QueryToolModule",
+    "start_query_tool_asset_warmup",
     "QueryToolRequests",
     "ensure_query_tool_assets",
     "get_cached_asset_path",

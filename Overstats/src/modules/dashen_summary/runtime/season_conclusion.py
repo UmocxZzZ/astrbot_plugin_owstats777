@@ -9,10 +9,11 @@ import re
 import threading
 import time
 from collections import Counter, OrderedDict, defaultdict
+from dataclasses import dataclass
 from functools import partial
 from io import BytesIO
 from pathlib import Path
-from PIL import Image, ImageDraw, ImageFont, ImageFilter
+from PIL import Image, ImageDraw, ImageFilter
 
 from ....constants.backgrounds import build_random_map_background
 from ....constants.ranks import get_rank_score, normalize_raw_rank_bucket, raw_rank_score_to_strength
@@ -27,6 +28,9 @@ from .dashen import (
     ranking_dist2,
     season,
 )
+from ....constants.rank_queues import normalize_rank_role
+from ....constants.ranks import stadium_rank_info
+from .match_awards import rates, compare, grade
 from .db import IDPoolDB
 from .ow_config import load_ow_config
 from .perf_log import append_perf_log
@@ -133,8 +137,6 @@ _GROUP_TITLE_DB = IDPoolDB()
 MAX_GROUP_TITLES_PER_PLAYER = 3
 GROUP_TITLE_COLOR_RE = re.compile(r"^(?:背景颜色)?#([0-9A-Fa-f]{6})$")
 
-OW_CONFIG = load_ow_config()
-
 
 async def _ensure_resolved_target_risk_status(resolved_target):
     if not isinstance(resolved_target, dict):
@@ -240,40 +242,49 @@ async def _send_summary_image(bot, ev, image_b64, image_message_formatter=None):
         ),
     )
 
-HERO_BY_GUID = {
-    str(item.get("heroGuid")): item
-    for item in OW_CONFIG.get("heroList", [])
-    if item.get("heroGuid")
-}
-HERO_LOOKUP = {}
-HERO_ALIASES_BY_GUID = defaultdict(list)
-for item in OW_CONFIG.get("heroList", []):
-    alias_keys = []
-    for key in ("heroGuid", "id", "guid"):
-        value = item.get(key)
-        if not value:
-            continue
-        value = str(value)
-        HERO_LOOKUP[value] = item
-        alias_keys.append(value)
-    canonical_guid = str(item.get("heroGuid") or (alias_keys[0] if alias_keys else ""))
-    if canonical_guid:
-        deduped_aliases = []
-        for alias in [canonical_guid, *alias_keys]:
-            if alias and alias not in deduped_aliases:
-                deduped_aliases.append(alias)
-        HERO_ALIASES_BY_GUID[canonical_guid] = deduped_aliases
-MAP_BY_GUID = {
-    str(item.get("guid")): item
-    for item in OW_CONFIG.get("mapList", [])
-    if item.get("guid")
-}
-HERO_ATTRS_BY_HERO = defaultdict(dict)
-for item in OW_CONFIG.get("heroAttrList", []):
-    hero_guid = str(item.get("heroGuid") or "")
-    value_guid = str(item.get("valueGuid") or "")
-    if hero_guid and value_guid:
-        HERO_ATTRS_BY_HERO[hero_guid][value_guid] = item
+@dataclass(frozen=True)
+class _Catalog:
+    config: dict
+    heroes: dict
+    hero_aliases: dict
+    maps: dict
+    hero_attrs: dict
+    attr_text: dict
+
+
+_catalog_cache = None
+_catalog_lock = threading.Lock()
+
+
+def _catalog() -> _Catalog:
+    """Publish all lookup tables together when the background refresh swaps the config."""
+    global _catalog_cache
+    cached = _catalog_cache
+    if cached is not None and cached.config is load_ow_config():
+        return cached
+    with _catalog_lock:
+        config = load_ow_config()
+        if _catalog_cache is not None and _catalog_cache.config is config:
+            return _catalog_cache
+        heroes, aliases = {}, {}
+        for item in config.get("heroList") or ():
+            keys = [str(item[k]) for k in ("heroGuid", "id", "guid") if item.get(k)]
+            if keys:
+                aliases[keys[0]] = list(dict.fromkeys(keys))
+                for key in keys:
+                    heroes[key] = item
+        maps = {str(item["guid"]): item for item in config.get("mapList") or () if item.get("guid")}
+        attrs, texts = defaultdict(dict), {}
+        for item in config.get("heroAttrList") or ():
+            if not isinstance(item, dict) or not item.get("valueGuid"):
+                continue
+            guid = str(item["valueGuid"])
+            texts[guid] = item.get("valueText") or guid
+            if item.get("heroGuid"):
+                attrs[str(item["heroGuid"])][guid] = item
+        _catalog_cache = _Catalog(config, heroes, aliases, maps, attrs, texts)
+        return _catalog_cache
+
 
 HERO_AVG_PERCENT_KEYWORDS = ("率", "效率", "占比")
 HERO_AVG_PERCENT_TEXTS = {"英雄获胜"}
@@ -290,15 +301,10 @@ PERIOD_HIGHLIGHT_BAND_COLORS = {
     "top2": (255, 220, 120),
 }
 GAME_TIME_GUID = "603482350067646497"
-ATTR_TEXT_BY_GUID = {
-    str(item.get("valueGuid")): item.get("valueText", str(item.get("valueGuid")))
-    for item in OW_CONFIG.get("heroAttrList", [])
-    if item.get("valueGuid")
-}
 QUICK_DIST_BUCKET_START = 500
 QUICK_DIST_BUCKET_END = 4900
 QUICK_DIST_BUCKET_STEP = 100
-QUICK_DIST_SNAPSHOT_VERSION = 3
+QUICK_DIST_SNAPSHOT_VERSION = 4
 QUICK_DIST_RANK_SPANS = (
     (500, 1000, "青铜"),
     (1000, 1500, "白银"),
@@ -383,7 +389,7 @@ def _normalize_hero_rank_score(rank_score):
 def _get_hero_avg_percent_guids(stat_guids=None):
     stat_guid_set = {str(guid) for guid in stat_guids} if stat_guids else None
     percent_guids = []
-    for hero_attrs in HERO_ATTRS_BY_HERO.values():
+    for hero_attrs in _catalog().hero_attrs.values():
         for value_guid, item in hero_attrs.items():
             if stat_guid_set is not None and value_guid not in stat_guid_set:
                 continue
@@ -479,24 +485,18 @@ def _short_name(name, max_len=12):
 
 
 def _hero_name(guid):
-    hero = HERO_LOOKUP.get(str(guid), {}) or HERO_BY_GUID.get(str(guid), {})
+    hero = _catalog().heroes.get(str(guid), {})
     return hero.get("name") or "Unknown Hero"
 
 
 def _map_name(guid):
-    return MAP_BY_GUID.get(str(guid), {}).get("name") or "Unknown Map"
+    return _catalog().maps.get(str(guid), {}).get("name") or "Unknown Map"
 
 
 def _role_label(hero_guid):
-    hero = HERO_LOOKUP.get(str(hero_guid), {}) or HERO_BY_GUID.get(str(hero_guid), {})
-    role = str(hero.get("roleType") or "").lower()
-    if role == "tank":
-        return "Tank"
-    if role in ("dps", "damage", "offense"):
-        return "Damage"
-    if role in ("healer", "support"):
-        return "Support"
-    return "Unknown"
+    hero = _catalog().heroes.get(str(hero_guid), {})
+    role = normalize_rank_role(hero.get("roleType")) or normalize_rank_role(hero.get("roleGuid"))
+    return {"tank": "Tank", "dps": "Damage", "healer": "Support"}.get(role, "Unknown")
 
 
 def _estimate_summary_image_bytes(image):
@@ -601,13 +601,13 @@ async def _prefetch_summary_images(urls):
 
 def _iter_summary_preload_urls():
     seen = set()
-    for item in OW_CONFIG.get("heroList", []):
+    for item in load_ow_config().get("heroList", []):
         for key in ("smallIconUrl", "ddHeroIcon", "circleIcon", "icon"):
             value = str(item.get(key) or "").strip()
             if value and value not in seen:
                 seen.add(value)
                 yield value
-    for item in OW_CONFIG.get("mapList", []):
+    for item in load_ow_config().get("mapList", []):
         value = str(item.get("icon") or "").strip()
         if value and value not in seen:
                 seen.add(value)
@@ -942,6 +942,37 @@ def _calculate_period_carry_score(
     )
 
 
+def _match_annotation(match, detail, me):
+    """Timeline label: compare only the same role, never mix Stadium with regular ranks."""
+    if _is_fight(match):
+        if not _is_comp(match):
+            return ""
+        info = me.get("rankInfo") or me.get("rank_info") or match.get("rankInfo") or {}
+        return stadium_rank_info(info)[1]
+
+    seconds = _num(detail.get("gameTimeSec"))
+    if seconds < 180:
+        return ""
+
+    def record(player):
+        heroes = [h for h in player.get("heroList") or [] if isinstance(h, dict)]
+        main = max(heroes, key=lambda h: _num(h.get("userTimeSec")), default={})
+        guid = (main.get("heroGuid") or main.get("heroId")) if _num(main.get("userTimeSec")) > 0 else None
+        role = _role_label(guid or player.get("heroGuid"))
+        if role == "Unknown":
+            identifier = normalize_rank_role(player.get("roleType") or player.get("roleGuid"))
+            role = {"tank": "Tank", "dps": "Damage", "healer": "Support"}.get(identifier)
+        return {"role": role, "rates": rates(player, seconds)}
+
+    target = record(me)
+    peers = [record(player) for side in ("teammateList", "enemyList")
+             for player in detail.get(side) or [] if isinstance(player, dict)
+             and not any(me.get(k) and me[k] == player.get(k) for k in ("bnetId", "customerToken", "name"))]
+    same_role = [peer for peer in peers if peer["role"] == target["role"]]
+    comparison = compare(target, same_role, 1, lobby=True)
+    return grade(comparison[0]) if comparison else ""
+
+
 def _build_stats(matches, detail_pairs, resolved_target):
     stats = {
         "total": len(matches),
@@ -981,6 +1012,7 @@ def _build_stats(matches, detail_pairs, resolved_target):
         "mode_total": Counter(),
         "mode_wins": Counter(),
         "detail_count": 0,
+        "match_annotations": {},
         "top3_strongest": [],
         "top3_worst": [],
     }
@@ -1033,6 +1065,8 @@ def _build_stats(matches, detail_pairs, resolved_target):
         if not me:
             continue
         stats["detail_count"] += 1
+        if match.get("matchId"):
+            stats["match_annotations"][str(match["matchId"])] = _match_annotation(match, detail, me)
         ret = _int(match.get("matchRet"))
         game_time = _int(detail.get("gameTimeSec"))
         stats["total_time"] += game_time
@@ -1043,7 +1077,7 @@ def _build_stats(matches, detail_pairs, resolved_target):
         stats["total_damage"] += max(0, _int(me.get("heroDamage")) - _int(match.get("heroDamage")))
         stats["total_healing"] += max(0, _int(me.get("cure")) - _int(match.get("cure")))
         stats["total_blocked"] += max(0, _int(me.get("resistDamage")) - _int(match.get("resistDamage")))
-        stats["total_final_hit"] += _int(me.get("finalHit") or me.get("finalBlows"))
+        stats["total_final_hit"] += _int(me.get("finalHit") if me.get("finalHit") not in (None, "") else me.get("finalBlows"))
         stats["total_solo_kills"] += _int(me.get("soloKills"))
         stats["total_damage_taken"] += _int(me.get("damageTaken"))
         stats["total_healing_taken"] += _int(me.get("healingTaken"))
@@ -1454,7 +1488,7 @@ async def _build_quick_strength_distribution_data(customer_token, matches):
         }
 
     results = await asyncio.gather(
-        *(match_rating_recent(match.get("matchId"), customer_token, OW_CONFIG) for match in sampled_matches),
+        *(match_rating_recent(match.get("matchId"), customer_token, load_ow_config()) for match in sampled_matches),
         return_exceptions=True,
     )
 
@@ -2076,18 +2110,18 @@ def _result_color(ret):
 
 
 def _hero_icon_url(hero_guid):
-    hero = HERO_LOOKUP.get(str(hero_guid), {}) or HERO_BY_GUID.get(str(hero_guid), {})
+    hero = _catalog().heroes.get(str(hero_guid), {})
     return hero.get("smallIconUrl") or ""
 
 
 def _canonical_hero_guid(hero_ref):
-    hero = HERO_LOOKUP.get(str(hero_ref), {}) or HERO_BY_GUID.get(str(hero_ref), {})
+    hero = _catalog().heroes.get(str(hero_ref), {})
     return str(hero.get("heroGuid") or hero_ref or "")
 
 
 def _hero_aliases(hero_ref):
     canonical_guid = _canonical_hero_guid(hero_ref)
-    aliases = list(HERO_ALIASES_BY_GUID.get(canonical_guid, []))
+    aliases = list(_catalog().hero_aliases.get(canonical_guid, []))
     raw_key = str(hero_ref or "")
     if raw_key and raw_key not in aliases:
         aliases.insert(0, raw_key)
@@ -2097,7 +2131,7 @@ def _hero_aliases(hero_ref):
 
 
 def _map_icon_url(map_guid):
-    return MAP_BY_GUID.get(str(map_guid), {}).get("icon") or ""
+    return _catalog().maps.get(str(map_guid), {}).get("icon") or ""
 
 
 def _role_cn(hero_guid):
@@ -2318,7 +2352,7 @@ def _build_period_stat_highlights(detail_pairs, resolved_target):
             hero_lookup_keys[canonical_guid].update(lookup_keys)
             for guid in stat_map.keys():
                 guid = str(guid)
-                stat_name = str(ATTR_TEXT_BY_GUID.get(guid) or guid)
+                stat_name = str(_catalog().attr_text.get(guid) or guid)
                 if guid in HERO_AVG_SKIP_VALUE_GUIDS or guid in PERIOD_HIGHLIGHT_EXCLUDED_GUIDS:
                     continue
                 if stat_name in PERIOD_HIGHLIGHT_EXCLUDED_TEXTS:
@@ -2364,7 +2398,7 @@ def _build_period_stat_highlights(detail_pairs, resolved_target):
     for canonical_guid, lookup_keys, rank_bucket, stat_map, user_time_sec, match_map_guid in hero_instances:
         for guid, raw_value in stat_map.items():
             guid = str(guid)
-            stat_name = str(ATTR_TEXT_BY_GUID.get(guid) or guid)
+            stat_name = str(_catalog().attr_text.get(guid) or guid)
             if guid in HERO_AVG_SKIP_VALUE_GUIDS or guid in PERIOD_HIGHLIGHT_EXCLUDED_GUIDS:
                 continue
             if stat_name in PERIOD_HIGHLIGHT_EXCLUDED_TEXTS:
@@ -3405,7 +3439,12 @@ async def _render_period_image(
             for idx, match in enumerate(row_matches):
                 x = start_x + (idx + 1) * step
                 _, color = _result_color(match.get("matchRet"))
-                draw.ellipse((x - 7, line_y - 7, x + 7, line_y + 7), fill=color)
+                annotation = stats["match_annotations"].get(str(match.get("matchId")))
+                if annotation:
+                    draw.rounded_rectangle((x - 30, line_y - 11, x + 30, line_y + 11), radius=7, fill=color)
+                    draw.text((x, line_y), annotation, font=_load_font(13, bold=True), anchor="mm", fill=(20, 28, 42))
+                else:
+                    draw.ellipse((x - 7, line_y - 7, x + 7, line_y + 7), fill=color)
                 dt = datetime.datetime.fromtimestamp(_num(match.get("beginTs")) / 1000)
                 map_label = _short_name(_map_name(match.get("mapGuid")), 6)
                 time_label = dt.strftime("%m-%d %H:%M") if period_scope_text == "本周" else dt.strftime("%H:%M")
@@ -3531,7 +3570,7 @@ def _render_season_image(stats, resolved_target):
     draw = ImageDraw.Draw(canvas, "RGBA")
 
     display_name = str(resolved_target.get("full_id") or "Unknown Player")
-    season_info = OW_CONFIG.get("seasonList", {}).get(str(season), {})
+    season_info = load_ow_config().get("seasonList", {}).get(str(season), {})
     season_text = f"S{season}"
     if season_info:
         season_text += f" | {season_info.get('startTime', '')}-{season_info.get('endTime', '')}"

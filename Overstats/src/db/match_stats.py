@@ -6,7 +6,7 @@ import sqlite3
 import threading
 import time
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence
 
 
 MATCH_STATS_DB_PATH = Path(__file__).resolve().parent / "match_stats.sqlite3"
@@ -415,6 +415,11 @@ class IDPoolDB:
         try:
             cursor = conn.cursor()
             try:
+                # Group titles are optional and are not created by this plugin.
+                if not cursor.execute(
+                    "SELECT 1 FROM sqlite_master WHERE name = 'group_title' AND type IN ('table', 'view')"
+                ).fetchone():
+                    return []
                 cursor.execute(
                     f"""
                     SELECT bnet_id, battletag, battlenum, title, color, {created_at_sql} AS created_at_ts

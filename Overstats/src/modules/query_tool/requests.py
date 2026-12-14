@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 from typing import Any, Dict
@@ -14,7 +15,7 @@ REMOTE_MOD_TRAIT_URL = "https://s.166.net/config/ds_ow/ow_record_query_tool_mod_
 REMOTE_HERO_ATTR_URL = "https://s.166.net/config/ds_ow/ow_hero_attr.json"
 REMOTE_PERK_LIST_URL = "https://s.166.net/config/ds_ow/ow_perk_list.json"
 
-REMOTE_TIMEOUT = 30
+REMOTE_TIMEOUT = 10
 SEARCH_NOTICE_TIMEOUT = 6
 SEARCH_NOTICE_TTL_SECONDS = 30
 SEARCH_NOTICE_FAILURE_TTL_SECONDS = 5
@@ -79,30 +80,18 @@ class QueryToolRequests:
 
     async def fetch_remote_query_tool(self) -> Dict[str, Any]:
         async with httpx.AsyncClient(headers=REMOTE_HEADERS, timeout=REMOTE_TIMEOUT) as client:
+            sources = {"query_tool": REMOTE_QUERY_TOOL_URL, **REMOTE_SECTION_SOURCES}
+            sections = await asyncio.gather(*(
+                self._fetch_json(client, url, key) for key, url in sources.items()
+            ), return_exceptions=True)
             merged: Dict[str, Any] = {}
-            failures = []
-            try:
-                base_config = await self._fetch_json(client, REMOTE_QUERY_TOOL_URL, "query_tool")
-                if isinstance(base_config, dict):
-                    for key, value in base_config.items():
-                        if key not in REMOTE_TOOL_EXCLUDED_KEYS:
-                            merged[key] = value
-            except Exception as exc:
-                failures.append(f"query_tool: {type(exc).__name__}: {exc}")
-                print(f"[overstats] failed to fetch remote query_tool base fields: {exc}")
-
-            for key, url in REMOTE_SECTION_SOURCES.items():
-                try:
-                    merged[key] = await self._fetch_json(client, url, key)
-                except Exception as exc:
-                    failures.append(f"{key}: {type(exc).__name__}: {exc}")
-                    print(f"[overstats] failed to fetch remote {key}: {exc}")
-            if not merged:
-                raise RuntimeError(
-                    "failed to fetch query_tool from NetEase remote sources: "
-                    + "; ".join(failures)
-                )
-            print(f"[overstats] fetched query_tool from NetEase remote sources: sections={len(merged)}")
+            for key, value in zip(sources, sections):
+                if key == "query_tool":
+                    if isinstance(value, dict):
+                        merged.update({k: v for k, v in value.items()
+                                       if k not in REMOTE_TOOL_EXCLUDED_KEYS})
+                elif isinstance(value, (dict, list)) and value:
+                    merged[key] = value
             return merged
 
     async def _fetch_json(self, client: httpx.AsyncClient, url: str, label: str) -> Any:

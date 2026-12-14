@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import asyncio
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import hashlib
@@ -14,35 +15,32 @@ from urllib.parse import urlparse
 
 import httpx
 
+from ..season_config import normalize_query_tool_config
+from ..font_resolver import resolve_query_tool_asset_dir
 from .requests import MANUAL_KEYS, REMOTE_HEADERS, QueryToolRequests
 
 
-PROJECT_ROOT = Path(__file__).resolve().parents[4]
-QUERY_TOOL_PATH = PROJECT_ROOT / "overstats" / "res" / "query_tool.json"
-
-
-def _get_query_tool_asset_dir() -> Path:
-    """Get the query tool asset directory, using Astrbot plugin_data if available."""
-    try:
-        from astrbot.core.utils.astrbot_path import get_astrbot_data_path
-        return Path(get_astrbot_data_path()) / "plugin_data" / "astrbot_plugin_owstats777" / "cache" / "query_tool_assets"
-    except ImportError:
-        return PROJECT_ROOT / "overstats" / "res" / "query_tool_assets"
-
-
-QUERY_TOOL_ASSET_DIR = _get_query_tool_asset_dir()
+PROJECT_ROOT = Path(__file__).resolve().parents[3]
+QUERY_TOOL_PATH = PROJECT_ROOT / "res" / "query_tool.json"
+QUERY_TOOL_ASSET_DIR = resolve_query_tool_asset_dir()
+_RUNTIME_DIR = QUERY_TOOL_ASSET_DIR.parent
+if _RUNTIME_DIR == PROJECT_ROOT / "res":
+    _RUNTIME_DIR = PROJECT_ROOT / "cache"
+QUERY_TOOL_RUNTIME_PATH = _RUNTIME_DIR / "query_tool.runtime.json"
 QUERY_TOOL_ASSET_MANIFEST_PATH = QUERY_TOOL_ASSET_DIR / "assets_manifest.json"
 IMAGE_URL_KEYS = ("icon", "image", "avatar", "portrait", "background", "smallIconUrl", "ddHeroIcon")
 ASSET_SECTION_DIRS = {
+    "appreciationLevelIcon": "appreciation",
     "mapList": "maps",
     "heroList": "heroes",
     "heroPerkList": "perk",
     "modTrait": "perk",
 }
-DEFAULT_ASSET_DOWNLOAD_WORKERS = 12
+DEFAULT_ASSET_DOWNLOAD_WORKERS = 4
+TEMPORARY_MAP_FALLBACK_GUIDS = {"576460752303428538"}  # 格里姆火山 may be absent from older runtime catalogs.
 
 _CONFIG_LOCK = threading.Lock()
-_CONFIG_UPDATED = False
+_REFRESH_LOCK = threading.Lock()
 _CONFIG_CACHE: Dict[str, Any] | None = None
 
 
@@ -89,36 +87,80 @@ def get_asset_download_workers() -> int:
         return DEFAULT_ASSET_DOWNLOAD_WORKERS
 
 
-def read_query_tool(default: Dict[str, Any] | None = None) -> Dict[str, Any]:
-    if default is None:
-        default = {}
-    if not QUERY_TOOL_PATH.exists():
-        return default
+def _read_config_object(path: Path) -> Dict[str, Any]:
+    if not path.exists():
+        return {}
     try:
-        data = json.loads(QUERY_TOOL_PATH.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else default
-    except Exception as exc:
-        print(f"[overstats] failed to read query tool config {QUERY_TOOL_PATH}: {exc}")
-    return default
+        payload = json.loads(path.read_text(encoding="utf-8-sig"))
+        if isinstance(payload, dict):
+            return payload
+        raise ValueError("expected a JSON object")
+    except (OSError, ValueError) as exc:
+        logging.getLogger("overstats").error(f"failed to read config {path}", exc_info=exc, extra={"file_only": True})
+        return {}
+
+
+def _retain_local_map_fallbacks(data: Dict[str, Any], local: Dict[str, Any]) -> None:
+    pending = {
+        str(row["guid"]): row
+        for row in local.get("mapList") or ()
+        if isinstance(row, dict) and str(row.get("guid")) in TEMPORARY_MAP_FALLBACK_GUIDS
+    }
+    if not pending:
+        return
+    rows = []
+    for row in data.get("mapList") or ():
+        if isinstance(row, dict):
+            fallback = pending.pop(str(row.get("guid")), None)
+            if fallback is not None:
+                row = {**fallback, **{key: value for key, value in row.items() if value}}
+        rows.append(row)
+    data["mapList"] = rows + list(pending.values())
+
+
+def read_query_tool(default: Dict[str, Any] | None = None) -> Dict[str, Any]:
+    # Git owns the resource configuration. Runtime owns only the remote cache.
+    data = dict(default or {})
+    local = _read_config_object(QUERY_TOOL_PATH)
+    data.update(local)
+    return _merge_sections(data, _read_config_object(QUERY_TOOL_RUNTIME_PATH))
+
+
+def _merge_sections(base: Dict[str, Any], overlay: Dict[str, Any], *,
+                    accepted: Dict[str, Any] | None = None) -> Dict[str, Any]:
+    merged = dict(base)
+    for key, value in overlay.items():
+        if key in MANUAL_KEYS or key == "noticeMessage" or value is None:
+            continue
+        previous = base.get(key)
+        if isinstance(previous, (list, dict)) and (not isinstance(value, type(previous)) or not value):
+            continue
+        if key in ("heroList", "mapList"):
+            id_field = "heroGuid" if key == "heroList" else "guid"
+            if not isinstance(value, list) or not value or not all(isinstance(row, dict) and row.get(id_field) for row in value):
+                continue
+            known = {str(row[id_field]) for row in value}
+            value = value + [row for row in previous or () if isinstance(row, dict) and str(row.get(id_field)) not in known]
+        merged[key] = value
+        if accepted is not None:
+            # Only cache fields actually received, not the bundled fallback rows.
+            accepted[key] = overlay[key]
+    _retain_local_map_fallbacks(merged, base)
+    return normalize_query_tool_config(merged)
 
 
 def write_query_tool(payload: Dict[str, Any]) -> None:
-    QUERY_TOOL_PATH.parent.mkdir(parents=True, exist_ok=True)
-    fd, temp_path = tempfile.mkstemp(
-        prefix="query_tool.",
-        suffix=".tmp",
-        dir=str(QUERY_TOOL_PATH.parent),
-    )
+    """Persist remote fields without modifying Git-managed resource files."""
+    QUERY_TOOL_RUNTIME_PATH.parent.mkdir(parents=True, exist_ok=True)
+    fd, temp_path = tempfile.mkstemp(prefix="query_tool.", suffix=".tmp", dir=str(QUERY_TOOL_RUNTIME_PATH.parent))
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as file:
-            json.dump(payload, file, ensure_ascii=False, indent=2)
+            json.dump({k: v for k, v in payload.items() if k not in MANUAL_KEYS and k != "noticeMessage"},
+                      file, ensure_ascii=False, indent=2)
             file.write("\n")
-        Path(temp_path).replace(QUERY_TOOL_PATH)
+        Path(temp_path).replace(QUERY_TOOL_RUNTIME_PATH)
     except Exception:
-        try:
-            Path(temp_path).unlink(missing_ok=True)
-        except OSError:
-            pass
+        Path(temp_path).unlink(missing_ok=True)
         raise
 
 
@@ -129,9 +171,82 @@ def get_cached_asset_path(url: str, category: str = "misc") -> Optional[Path]:
     folder = QUERY_TOOL_ASSET_DIR / category
     stem = _asset_hash(url)
     for path in folder.glob(f"{stem}.*"):
-        if path.is_file():
+        if path.is_file() and path.suffix != ".tmp":
             return path
     return None
+
+
+def _write_asset_bytes(path: Path, content: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(prefix=f"{path.stem}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(content)
+        Path(temporary).replace(path)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+
+
+def start_query_tool_asset_warmup() -> threading.Event:
+    """Warm images without delaying HTTP startup; stop scheduling on shutdown."""
+    stop = threading.Event()
+
+    def run() -> None:
+        try:
+            config = query_tool_module.refresh(stop=stop)
+            if stop.is_set():
+                return
+            assets = list(_iter_unique_asset_urls(config))
+            pending = iter(assets)
+            lock = threading.Lock()
+            counts = {"cached": 0, "downloaded": 0, "failed": 0}
+            manifest = _read_asset_manifest()
+
+            def worker() -> None:
+                try:
+                    with httpx.Client(headers=REMOTE_HEADERS, timeout=20.0, follow_redirects=True) as client:
+                        while not stop.is_set():
+                            with lock:
+                                item = next(pending, None)
+                            if item is None or stop.is_set():
+                                break
+                            url, category = item["url"], item["category"]
+                            try:
+                                path = get_cached_asset_path(url, category)
+                                status = "cached" if path else "downloaded"
+                                if path is None:
+                                    if stop.is_set():
+                                        break
+                                    path = _download_asset(client, url, category)
+                                entry = {"category": category, "path": str(path.relative_to(QUERY_TOOL_ASSET_DIR))}
+                            except Exception as exc:
+                                logging.getLogger("overstats").debug("Asset download failed: %s", category)
+                                status = "failed"
+                                entry = {"category": category, "error": f"{type(exc).__name__}: {exc}"}
+                            with lock:
+                                counts[status] += 1
+                                manifest[url] = entry
+                except Exception as exc:
+                    logging.getLogger("overstats").error("background asset worker failed", exc_info=exc, extra={"file_only": True})
+
+            workers = [threading.Thread(target=worker, name="query-tool-asset", daemon=True)
+                       for _ in range(min(get_asset_download_workers(), len(assets)))]
+            for thread in workers:
+                thread.start()
+            for thread in workers:
+                thread.join()
+            if stop.is_set():
+                return
+            _write_asset_manifest(manifest)
+            logging.getLogger("overstats").info(
+                "Assets | cached=%s  downloaded=%s  failed=%s",
+                counts["cached"], counts["downloaded"], counts["failed"],
+            )
+        except Exception as exc:
+            logging.getLogger("overstats").error("background asset warmup failed", exc_info=exc, extra={"file_only": True})
+
+    threading.Thread(target=run, name="query-tool-warmup", daemon=True).start()
+    return stop
 
 
 def ensure_query_tool_assets(config: Dict[str, Any] | None = None) -> Dict[str, Any]:
@@ -194,7 +309,7 @@ def ensure_query_tool_assets(config: Dict[str, Any] | None = None) -> Dict[str, 
                         "error": f"{type(exc).__name__}: {exc}",
                     }
                     print()
-                    print(f"[overstats] failed to download query_tool asset {url}: {exc}")
+                    logging.getLogger("overstats").error("failed to download query_tool asset", exc_info=exc, extra={"file_only": True})
                 _print_asset_progress(checked, total, cached, downloaded, failed, status)
 
     _write_asset_manifest(manifest)
@@ -228,33 +343,35 @@ class QueryToolModule:
             return self.refresh(force=True)
         if _CONFIG_CACHE is not None:
             return _CONFIG_CACHE
-        return self.refresh(force=False)
-
-    def refresh(self, *, force: bool = False) -> Dict[str, Any]:
-        global _CONFIG_CACHE, _CONFIG_UPDATED
-        if _CONFIG_UPDATED and not force and _CONFIG_CACHE is not None:
+        with _CONFIG_LOCK:
+            if _CONFIG_CACHE is None:
+                _CONFIG_CACHE = read_query_tool()
             return _CONFIG_CACHE
 
-        with _CONFIG_LOCK:
-            if _CONFIG_UPDATED and not force and _CONFIG_CACHE is not None:
-                return _CONFIG_CACHE
-
-            local_config = read_query_tool(default={})
-            remote_config = _run_async_sync(self.requests.fetch_remote_query_tool)
-            merged_config = dict(remote_config)
-
-            for key in MANUAL_KEYS:
-                if key in local_config:
-                    merged_config[key] = local_config[key]
-
+    def refresh(self, *, force: bool = False, stop: threading.Event | None = None) -> Dict[str, Any]:
+        global _CONFIG_CACHE
+        # Do not hold the reader lock while waiting for any remote endpoint.
+        with _REFRESH_LOCK:
+            current = self.load()
             try:
-                write_query_tool(merged_config)
-            except Exception as exc:
-                print(f"[overstats] failed to write {QUERY_TOOL_PATH}: {exc}")
-
-            _CONFIG_CACHE = merged_config
-            _CONFIG_UPDATED = True
-            return merged_config
+                remote = _run_async_sync(self.requests.fetch_remote_query_tool)
+                if not remote or (stop and stop.is_set()):
+                    return current
+                accepted: Dict[str, Any] = {}
+                merged = _merge_sections(current, remote, accepted=accepted)
+                if not accepted:
+                    return current
+            except Exception:
+                logging.getLogger("overstats").warning("大神配置刷新失败，继续使用本地配置", exc_info=True)
+                return current
+            try:
+                cached = _read_config_object(QUERY_TOOL_RUNTIME_PATH)
+                write_query_tool({**cached, **accepted})
+            except OSError:
+                logging.getLogger("overstats").warning("无法写入运行时配置", exc_info=True)
+            with _CONFIG_LOCK:
+                _CONFIG_CACHE = merged
+            return merged
 
     def ensure_assets(self) -> Dict[str, Any]:
         return ensure_query_tool_assets(self.load(force_refresh=False))
@@ -270,7 +387,12 @@ def load_query_tool(force_refresh: bool = False) -> Dict[str, Any]:
 def _iter_asset_urls(config: Dict[str, Any]) -> Iterable[Dict[str, str]]:
     for section, value in (config or {}).items():
         category = ASSET_SECTION_DIRS.get(section, _category_from_section(section))
-        if isinstance(value, list):
+        if section == "appreciationLevelIcon" and isinstance(value, dict):
+            for raw in value.values():
+                url = _normalize_url(raw) if isinstance(raw, str) else ""
+                if url.startswith(("http://", "https://")):
+                    yield {"url": url, "category": category}
+        elif isinstance(value, list):
             for item in value:
                 if isinstance(item, dict):
                     yield from _iter_item_urls(item, category)
@@ -311,9 +433,7 @@ def _download_asset(client: httpx.Client, url: str, category: str) -> Path:
     folder = QUERY_TOOL_ASSET_DIR / category
     folder.mkdir(parents=True, exist_ok=True)
     path = folder / f"{_asset_hash(url)}{extension}"
-    temp_path = path.with_suffix(path.suffix + ".tmp")
-    temp_path.write_bytes(content)
-    temp_path.replace(path)
+    _write_asset_bytes(path, content)
     return path
 
 
@@ -354,11 +474,8 @@ def _read_asset_manifest() -> Dict[str, Any]:
 
 
 def _write_asset_manifest(manifest: Dict[str, Any]) -> None:
-    QUERY_TOOL_ASSET_DIR.mkdir(parents=True, exist_ok=True)
-    QUERY_TOOL_ASSET_MANIFEST_PATH.write_text(
-        json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
-    )
+    content = (json.dumps(manifest, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    _write_asset_bytes(QUERY_TOOL_ASSET_MANIFEST_PATH, content)
 
 
 def _print_asset_progress(

@@ -47,25 +47,25 @@ def tearDownModule():
 
 class SeasonTests(unittest.TestCase):
     def test_current_season_uses_manual_and_auto_max(self):
-        self.assertEqual(seasons.get_dashen_current_season({}), 25)
+        self.assertEqual(seasons.get_dashen_current_season({}), 26)
         self.assertEqual(seasons.get_dashen_current_season({
-            "AIEvaluateConfig": [None, {"seasonIdList": ["bad", 24, "26"]}],
-        }), 26)
+            "AIEvaluateConfig": [None, {"seasonIdList": ["bad", 25, "27"]}],
+        }), 27)
 
     def test_rollover_uses_current_mapping_entry_not_last_entry(self):
         config = {"seasonList": {
-            "25": {"startTime": "2026.10.6"},
-            "24": {"startTime": "2026.8.1"},
+            "26": {"startTime": "2026.10.6"},
+            "25": {"startTime": "2026.8.1"},
         }}
         self.assertEqual(seasons.get_dashen_season_rollover_at(config), seasons.dt.datetime(2026, 10, 6))
 
     def test_rollover_falls_back_to_previous_end(self):
-        config = {"seasonList": {"24": {"endTime": "2026/10/6"}}}
+        config = {"seasonList": {"25": {"endTime": "2026/10/6"}}}
         self.assertEqual(seasons.get_dashen_season_rollover_at(config), seasons.dt.datetime(2026, 10, 6))
 
     def test_missing_rollover_is_not_a_fabricated_date(self):
         self.assertIsNone(seasons.get_dashen_season_rollover_at({}))
-        self.assertIsNone(seasons.get_dashen_season_rollover_at({"seasonList": {"24": {"startTime": "2026.8.1"}}}))
+        self.assertIsNone(seasons.get_dashen_season_rollover_at({"seasonList": {"25": {"startTime": "2026.8.1"}}}))
 
     def test_date_formats(self):
         for value in ("2026.10.6", "2026/10/6", "2026-10-06", "2026-10-06T00:00:00"):
@@ -75,11 +75,11 @@ class SeasonTests(unittest.TestCase):
         self.assertIsNone(seasons.parse_dashen_season_time("2026.13.40"))
 
     def test_normalize_preserves_mapping_and_input(self):
-        config = {"seasonList": {"24": {"endTime": "2026.10.6"}}}
+        config = {"seasonList": {"25": {"endTime": "2026.10.6"}}}
         normalized = seasons.normalize_query_tool_config(config)
-        self.assertNotIn("25", config["seasonList"])
-        self.assertEqual(normalized["seasonList"]["25"]["startTime"], "2026.10.6")
-        self.assertEqual(normalized["seasonList"]["23"]["startTime"], "")
+        self.assertNotIn("26", config["seasonList"])
+        self.assertEqual(normalized["seasonList"]["26"]["startTime"], "2026.10.6")
+        self.assertEqual(normalized["seasonList"]["24"]["startTime"], "")
 
 
 class PaginationTests(unittest.IsolatedAsyncioTestCase):
@@ -102,12 +102,12 @@ class PaginationTests(unittest.IsolatedAsyncioTestCase):
             "test-token", limit=12, include_previous_season=True, pages_per_batch=2,
         ), timeout=1)
         self.assertEqual({row["matchId"] for row in result}, {"current", "previous"})
-        self.assertEqual({row["_dashenSeason"] for row in result}, {24, 25})
+        self.assertEqual({row["_dashenSeason"] for row in result}, {25, 26})
         self.assertEqual(api.query_match_list.await_count, 8)
 
     async def test_explicit_current_season_fallback(self):
         async def fetch(_token, _mode, *, page, season):
-            entries = [{"matchId": "one"}] if season == 25 else []
+            entries = [{"matchId": "one"}] if season == 26 else []
             return {"code": 0, "data": {"matchList": entries}}
         api = SimpleNamespace(query_match_list=AsyncMock(side_effect=fetch))
         result = await DashenQuickStrengthRequests(api).list_recent_quick_matches(
@@ -208,9 +208,9 @@ class RenderTests(unittest.TestCase):
         self.assertEqual(counts[-1], 1)
 
     def test_strength_render_dimensions(self):
-        with patch.object(strength_render, "_draw_background"):
+        with patch.object(strength_render, "build_random_map_background", return_value=None):
             rendered = strength_render.render_quick_strength(player_name="测试#1234", bnet_id="42", summary={}, matches=[])
-        self.assertEqual(Image.open(BytesIO(rendered.content)).size, (1500, 1076))
+        self.assertEqual(Image.open(BytesIO(rendered.content)).size, (2000, 1402))
 
     def test_history_empty_and_ranked_cards_render(self):
         rows = [{"roleType": role, "lastRankInfo": {}, "maxRankInfo": {"rankName": "Emerald", "rankSubTier": 3}, "matchSum": 12, "winRate": 50}

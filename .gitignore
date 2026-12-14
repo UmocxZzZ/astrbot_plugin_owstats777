@@ -46,6 +46,9 @@ docker-compose.yml
 docker-compose.yaml
 
 # Overstats 运行时缓存（打包时排除）
+Overstats/cache/query_tool.runtime.json
+*.sqlite3-wal
+*.sqlite3-shm
 Overstats/res/cache_img/
 Overstats/res/query_tool_assets/
 Overstats/src/modules/dashen_summary/runtime/cache/

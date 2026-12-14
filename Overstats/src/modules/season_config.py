@@ -8,8 +8,6 @@ multiple requests.py files.
 from __future__ import annotations
 
 import datetime as dt
-import json
-from pathlib import Path
 from typing import Any, Dict, Mapping, Optional
 
 try:
@@ -21,34 +19,15 @@ except ModuleNotFoundError:
         overstats_config = None  # type: ignore[assignment]
 
 
-_QUERY_TOOL_PATH_CANDIDATES = (
-    Path(__file__).resolve().parents[2] / "res" / "query_tool.json",
-    Path(__file__).resolve().parents[3] / "Overstats" / "res" / "query_tool.json",
-)
-
-
 def _config_value(name: str, default: Any) -> Any:
     if overstats_config is None:
         return default
     return getattr(overstats_config, name, default)
 
 
-def _find_query_tool_path() -> Optional[Path]:
-    for candidate in _QUERY_TOOL_PATH_CANDIDATES:
-        if candidate.exists():
-            return candidate
-    return None
-
-
 def _read_query_tool_config() -> Dict[str, Any]:
-    path = _find_query_tool_path()
-    if path is None:
-        return {}
-    try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-        return payload if isinstance(payload, dict) else {}
-    except Exception:
-        return {}
+    from .query_tool.service import load_query_tool
+    return load_query_tool()
 
 
 def parse_dashen_season_time(date_str: str) -> Optional[dt.datetime]:
@@ -63,8 +42,8 @@ def parse_dashen_season_time(date_str: str) -> Optional[dt.datetime]:
 
 
 def get_dashen_manual_season() -> int:
-    """Read DASHEN_CURRENT_SEASON from config (default 25)."""
-    return int(_config_value("DASHEN_CURRENT_SEASON", 25))
+    """Read DASHEN_CURRENT_SEASON from config (default 26)."""
+    return int(_config_value("DASHEN_CURRENT_SEASON", 26))
 
 
 def get_dashen_history_start_season() -> int:

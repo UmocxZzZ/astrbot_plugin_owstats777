@@ -23,8 +23,9 @@ try:
         dashen_hero_treemap_module,
         normalize_treemap_mode,
     )
-    from overstats.src.modules.query_tool import ensure_query_tool_assets, load_query_tool
+    from overstats.src.modules.query_tool import start_query_tool_asset_warmup, load_query_tool
     from overstats.src.modules.dashen_match import DashenMatchQuery, dashen_match_module
+    from overstats.src.modules.dashen_match.requests import MATCH_FILTER_KEYS
     from overstats.src.modules.dashen_sameplay import DashenSameplayQuery, dashen_sameplay_module
     from overstats.src.modules.dashen_rank_history import DashenRankHistoryQuery, dashen_rank_history_module
     from overstats.src.modules.dashen_quick_strength import DashenQuickStrengthQuery, dashen_quick_strength_module
@@ -70,8 +71,9 @@ except ModuleNotFoundError:
         dashen_hero_treemap_module,
         normalize_treemap_mode,
     )
-    from src.modules.query_tool import ensure_query_tool_assets, load_query_tool
+    from src.modules.query_tool import start_query_tool_asset_warmup, load_query_tool
     from src.modules.dashen_match import DashenMatchQuery, dashen_match_module
+    from src.modules.dashen_match.requests import MATCH_FILTER_KEYS
     from src.modules.dashen_sameplay import DashenSameplayQuery, dashen_sameplay_module
     from src.modules.dashen_rank_history import DashenRankHistoryQuery, dashen_rank_history_module
     from src.modules.dashen_quick_strength import DashenQuickStrengthQuery, dashen_quick_strength_module
@@ -116,13 +118,17 @@ def _coerce_bool(value: object, default: bool) -> bool:
     return bool(value)
 
 
+def _dashen_match_filters(payload: Dict[str, object]) -> Dict[str, str]:
+    return {key: value for key in MATCH_FILTER_KEYS if (value := str(payload.get(key) or "").strip())}
+
+
 def _coerce_profile_render_mode(payload: Dict[str, object]) -> str:
     if _coerce_bool(payload.get("competitive"), False):
         return "competitive"
     raw_mode = str(payload.get("mode") or payload.get("render_mode") or "").strip().lower()
     if raw_mode in {"competitive", "comp", "ranked"}:
         return "competitive"
-    return "quick"
+    return "quick" if raw_mode in {"quick", "leisure"} else "auto"
 
 
 def _coerce_optional_int(payload: Dict[str, object], *keys: str) -> Optional[int]:
@@ -676,25 +682,46 @@ class OverstatsCoreService:
         result = await ow_guess_module.query_guess_replies(query)
         return result.to_dict()
 
+    async def handle_dashen_map_treemap(self, payload, *, render=False):
+        from .modules.dashen_map_treemap.service import query_map_treemap
+
+        return await self.dashen_request_queue.run(
+            "map_treemap_image" if render else "map_treemap",
+            lambda: query_map_treemap(payload, render=render),
+        )
+
+    @staticmethod
+    def _patch_reader_args(payload):
+        return {
+            "patch_kind": payload.get("patch_kind", payload.get("kind")),
+            "view": payload.get("view") or "auto", "section": payload.get("section") or "",
+            "hero": payload.get("hero") or "", "page": payload.get("page", 1),
+            "patch_id": payload.get("patch_id") or "",
+        }
+
     async def handle_patch_notes(self, payload: Dict[str, object]) -> Dict[str, object]:
-        patch_kind = payload.get("patch_kind")
-        if patch_kind is None:
-            patch_kind = payload.get("kind")
-        result = await patch_notes_module.query_patch_notes(patch_kind=patch_kind, render=False)
+        result = await patch_notes_module.query_patch_notes(**self._patch_reader_args(payload), render=False)
         return result.to_dict()
 
     async def handle_patch_notes_image(self, payload: Dict[str, object]) -> bytes:
-        patch_kind = payload.get("patch_kind")
-        if patch_kind is None:
-            patch_kind = payload.get("kind")
-        result = await patch_notes_module.query_patch_notes(patch_kind=patch_kind, render=True)
+        result = await patch_notes_module.query_patch_notes(**self._patch_reader_args(payload), render=True)
         if not result.image:
-            raise ModuleError(
-                error="render_failed",
-                message="Patch notes image was not generated.",
-                status_code=500,
-            )
+            raise ModuleError(error="render_failed", message="Patch notes image was not generated.", status_code=500)
         return result.image.content
+
+    async def handle_patch_notes_replies(self, payload: Dict[str, object]) -> Dict[str, object]:
+        result = await patch_notes_module.query_patch_notes(**self._patch_reader_args(payload), render=True)
+        output = result.to_dict()
+        meta = result.reader
+        message = f"{'更新总览' if meta['view'] == 'overview' else '补丁正文'} · 第 {meta['page']}/{meta['page_count']} 页"
+        if meta['view'] == 'overview':
+            message += "\n绿色增强、红色削弱、黄色调整。发送 /ow 补丁 详情 查看正文。"
+        message += "\n原文：" + str(meta.get('source_url') or '')
+        output["replies"] = [{"type": "text", "data": message}]
+        if result.image:
+            output["replies"].append({"type": "image", "media_type": "image/png",
+                "base64": base64.b64encode(result.image.content).decode("ascii")})
+        return output
 
     async def handle_ow_hero_perk(self, payload: Dict[str, object]) -> Dict[str, object]:
         query = _build_ow_hero_perk_query(payload)
@@ -832,6 +859,7 @@ class OverstatsCoreService:
 
         result = await dashen_match_module.query_match_list(
             DashenMatchQuery(
+                filters=_dashen_match_filters(payload),
                 customer_token=customer_token,
                 bnet_id=bnet_id,
                 target_count=target_count,
@@ -867,6 +895,7 @@ class OverstatsCoreService:
 
         result = await dashen_match_module.query_match_list_replies(
             DashenMatchQuery(
+                filters=_dashen_match_filters(payload),
                 customer_token=customer_token,
                 bnet_id=bnet_id,
                 target_count=int(payload.get("target_count") or payload.get("limit") or 20),
@@ -909,6 +938,7 @@ class OverstatsCoreService:
 
         result = await dashen_match_module.query_match_list(
             DashenMatchQuery(
+                filters=_dashen_match_filters(payload),
                 customer_token=customer_token,
                 bnet_id=bnet_id,
                 target_count=target_count,
@@ -1159,6 +1189,8 @@ class OverstatsCoreService:
         if index_value is None:
             index_value = payload.get("idx")
 
+        if match_id and bnet_id and not customer_token:
+            customer_token = await dashen_match_module.resolve_match_target(bnet_id)
         if match_id and not customer_token:
             raise ModuleError(
                 error="missing_customer_token",
@@ -1177,7 +1209,7 @@ class OverstatsCoreService:
         if match_id:
             result = await dashen_match_module.query_match_detail(
                 customer_token,
-                match_id,
+                {"matchId": match_id, "gameMode": str(payload.get("match_mode") or "")} if payload.get("match_mode") else match_id,
                 render=False,
             )
         else:
@@ -1193,6 +1225,7 @@ class OverstatsCoreService:
             include_previous_season = _coerce_bool(payload.get("include_previous_season"), True)
             result = await dashen_match_module.query_match_detail_by_index(
                 DashenMatchQuery(
+                    filters=_dashen_match_filters(payload),
                     customer_token=customer_token,
                     bnet_id=bnet_id,
                     target_count=target_count,
@@ -1234,6 +1267,8 @@ class OverstatsCoreService:
         if analyze:
             show_all_heroes = True
 
+        if match_id and bnet_id and not customer_token:
+            customer_token = await dashen_match_module.resolve_match_target(bnet_id)
         if match_id and not customer_token:
             raise ModuleError(
                 error="missing_customer_token",
@@ -1259,6 +1294,7 @@ class OverstatsCoreService:
                     hint='Example: {"bnet_id":"Player#12345","index":0}',
                 )
             query = DashenMatchQuery(
+                filters=_dashen_match_filters(payload),
                 customer_token=customer_token,
                 bnet_id=bnet_id,
                 target_count=int(payload.get("target_count") or payload.get("limit") or 20),
@@ -1272,6 +1308,7 @@ class OverstatsCoreService:
             query=query,
             customer_token=customer_token,
             match_id=match_id,
+            match_mode=str(payload.get("match_mode") or ""),
             index=int(index_value) if index_value is not None else None,
             show_all_heroes=show_all_heroes,
             analyze=analyze,
@@ -1298,6 +1335,8 @@ class OverstatsCoreService:
         if index_value is None:
             index_value = payload.get("idx")
 
+        if match_id and bnet_id and not customer_token:
+            customer_token = await dashen_match_module.resolve_match_target(bnet_id)
         if match_id and not customer_token:
             raise ModuleError(
                 error="missing_customer_token",
@@ -1323,6 +1362,7 @@ class OverstatsCoreService:
                     hint='Example: {"bnet_id":"Player#12345","index":0}',
                 )
             query = DashenMatchQuery(
+                filters=_dashen_match_filters(payload),
                 customer_token=customer_token,
                 bnet_id=bnet_id,
                 target_count=int(payload.get("target_count") or payload.get("limit") or 20),
@@ -1336,6 +1376,7 @@ class OverstatsCoreService:
             query=query,
             customer_token=customer_token,
             match_id=match_id,
+            match_mode=str(payload.get("match_mode") or ""),
             index=int(index_value) if index_value is not None else None,
         )
         return {
@@ -1384,6 +1425,7 @@ class OverstatsCoreService:
         include_previous_season = _coerce_bool(payload.get("include_previous_season"), True)
         result = await dashen_match_module.query_match_detail_by_index(
             DashenMatchQuery(
+                filters=_dashen_match_filters(payload),
                 customer_token=customer_token,
                 bnet_id=bnet_id,
                 target_count=target_count,
@@ -1754,16 +1796,7 @@ class AsyncRunner:
 
 
 def create_server(config: APIConfig) -> ThreadingHTTPServer:
-    query_tool_config = load_query_tool()
-    asset_status = ensure_query_tool_assets(query_tool_config)
-    print(
-        "[overstats] query_tool assets "
-        f"checked={asset_status['checked']} "
-        f"cached={asset_status.get('cached', 0)} "
-        f"downloaded={asset_status['downloaded']} "
-        f"failed={asset_status['failed']} "
-        f"dir={asset_status['asset_dir']}"
-    )
+    load_query_tool()
     service = OverstatsCoreService(
         dashen_max_concurrent_requests=config.dashen_max_concurrent_requests,
         dashen_max_accepted_requests=config.dashen_max_accepted_requests,
@@ -1839,6 +1872,14 @@ def create_server(config: APIConfig) -> ThreadingHTTPServer:
 
             if path == "/api/v2/internal/player-identity/search":
                 self._handle_player_identity_search_post()
+                return
+
+            if path in {"/api/v2/dashen-map-treemap", "/api/v2/dashen-map-treemap/image"}:
+                self._handle_map_treemap_post(render=path.endswith("/image"))
+                return
+
+            if path == "/api/v2/patch-notes/replies":
+                self._handle_patch_notes_post(replies=True)
                 return
 
             if path == "/api/v2/patch-notes/image":
@@ -2630,7 +2671,26 @@ def create_server(config: APIConfig) -> ThreadingHTTPServer:
 
             self._send_json(HTTPStatus.OK, result)
 
-        def _handle_patch_notes_post(self) -> None:
+        def _handle_map_treemap_post(self, *, render: bool) -> None:
+            try:
+                payload = self._read_json_body()
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid_json", "message": str(exc)})
+                return
+            try:
+                result = async_runner.run(service.handle_dashen_map_treemap(payload, render=render))
+            except ModuleError as exc:
+                self._send_json(HTTPStatus(exc.status_code), {"ok": False, "error": exc.error, "message": exc.message})
+                return
+            except Exception:
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": "map_failed", "message": "地图统计失败，请稍后重试。"})
+                return
+            if render:
+                self._send_binary(HTTPStatus.OK, result, "image/png")
+            else:
+                self._send_json(HTTPStatus.OK, result)
+
+        def _handle_patch_notes_post(self, *, replies: bool = False) -> None:
             try:
                 payload = self._read_json_body()
             except ValueError as exc:
@@ -2645,7 +2705,7 @@ def create_server(config: APIConfig) -> ThreadingHTTPServer:
                 return
 
             try:
-                result = async_runner.run(service.handle_patch_notes(payload))
+                result = async_runner.run(service.handle_patch_notes_replies(payload) if replies else service.handle_patch_notes(payload))
             except ModuleError as exc:
                 self._send_json(
                     HTTPStatus(exc.status_code),
@@ -4192,9 +4252,11 @@ def create_server(config: APIConfig) -> ThreadingHTTPServer:
             self.wfile.flush()
 
     server = ThreadingHTTPServer((config.host, config.port), OverstatsRequestHandler)
+    warmup_stop = start_query_tool_asset_warmup()
     original_server_close = server.server_close
 
     def server_close() -> None:
+        warmup_stop.set()
         dashen_api_client.match_detail_recorder = previous_match_detail_recorder
         dashen_api_client.player_identity_recorder = previous_player_identity_recorder
         dashen_api_client.request_metrics_recorder = previous_request_metrics_recorder

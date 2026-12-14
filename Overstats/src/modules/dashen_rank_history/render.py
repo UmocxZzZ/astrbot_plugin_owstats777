@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import logging
+
 from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
@@ -16,9 +18,9 @@ except ModuleNotFoundError:
     from src.modules.query_tool import get_cached_asset_path, load_query_tool
 
 try:
-    from overstats.src.constants.ranks import get_rank_score, get_rank_sub_tier, raw_rank_score_to_icon_level, rank_info_to_icon_level
+    from overstats.src.constants.ranks import get_rank_score, get_rank_sub_tier, stadium_rank_info, rank_info_to_icon_level
 except ModuleNotFoundError:
-    from src.constants.ranks import get_rank_score, get_rank_sub_tier, raw_rank_score_to_icon_level, rank_info_to_icon_level
+    from src.constants.ranks import get_rank_score, get_rank_sub_tier, stadium_rank_info, rank_info_to_icon_level
 
 try:
     from overstats.src.modules.font_resolver import load_font, resolve_resource_dir, resolve_query_tool_asset_dir
@@ -27,16 +29,25 @@ except ModuleNotFoundError:
     from src.modules.font_resolver import load_font, resolve_resource_dir, resolve_query_tool_asset_dir
     from src.modules.risk_status import draw_risk_status_badge
 
+from ..dashen_summary.runtime.summary_style import C, RADIUS_CARD, RADIUS_TILE, mix, themed, vertical_scrim
+from ..dashen_summary.runtime.summary_typography import SmoothDraw, smooth_mask
+from ...constants.rank_queues import rank_card_track
 from .requests import fight_payload_has_content, payload_data, sport_payload_has_content
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[4]
 RESOURCE_DIR = resolve_resource_dir()
 SEASON_LOGO_DIR = RESOURCE_DIR / "season_logo"
-SEASON_BANNER_SUFFIXES = (".png", ".jpg", ".jpeg", ".webp")
 RANK_FLAT_DIR = RESOURCE_DIR / "rank_flat"
 QUERY_TOOL_ASSET_DIR = resolve_query_tool_asset_dir()
 HISTORY_SUBTITLE = "历史段位"
+CARD_W, CARD_H = 500, 1000
+BANNER_H = 176
+HERO_TOP = 292
+COMPETITIVE_TOP = 460
+STADIUM_TOP = 726
+RANK_TEXT = (22, 25, 32)
+_FONT_CACHE: Dict[Any, Any] = {}
 ROLE_ORDER = {"tank": 0, "dps": 1, "healer": 2, "open": 3}
 ROLE_LABELS = {
     "tank": "重装",
@@ -69,22 +80,22 @@ def collect_missing_assets(seasons: Sequence[Dict[str, Any]]) -> List[str]:
 
     if not (RESOURCE_DIR / "comp.png").exists():
         if any(bool(item.get("has_competitive")) for item in seasons):
-            _append("overstats/res/comp.png")
+            _append("Overstats/res/comp.png")
 
     if not (RESOURCE_DIR / "fight.png").exists():
         if any(bool(item.get("has_stadium")) for item in seasons):
-            _append("overstats/res/fight.png")
+            _append("Overstats/res/fight.png")
 
     for filename in ROLE_ICON_FILENAMES.values():
         if not (RESOURCE_DIR / filename).exists():
-            _append(f"overstats/res/{filename}")
+            _append(f"Overstats/res/{filename}")
 
     for item in seasons:
         season = int(item.get("season") or 0)
         if season <= 0:
             continue
-        if _find_season_banner_path(season) is None:
-            _append(f"overstats/res/season_logo/s{season}.png")
+        if not _find_season_banner_path(season).exists():
+            _append(f"Overstats/res/season_logo/s{season}.png")
         for payload_key, rows_key, prefix in (
             ("sport_payload", "guideCountData", ""),
             ("fight_payload", "roleTypeCountData", "c"),
@@ -96,13 +107,14 @@ def collect_missing_assets(seasons: Sequence[Dict[str, Any]]) -> List[str]:
                     info = row.get(key)
                     if not isinstance(info, dict):
                         continue
-                    level = raw_rank_score_to_icon_level(get_rank_score(info)) if prefix else rank_info_to_icon_level(info)
+                    level = stadium_rank_info(info)[0] if prefix else rank_info_to_icon_level(info)
                     filename = f"{prefix}{level}.png"
                     if level > 0 and not (RANK_FLAT_DIR / filename).exists():
-                        _append(f"overstats/res/rank_flat/{filename}")
+                        _append(f"Overstats/res/rank_flat/{filename}")
     return missing
 
 
+@themed
 def render_rank_history(
     *,
     player_name: str,
@@ -111,7 +123,7 @@ def render_rank_history(
     risk_status: Any = None,
 ) -> RenderedImage:
     try:
-        from PIL import Image, ImageDraw
+        from PIL import Image  # noqa: F401
     except ModuleNotFoundError as exc:
         raise RuntimeError("render.py requires Pillow to output images") from exc
 
@@ -124,18 +136,18 @@ def render_rank_history(
         rows = (len(season_cards) - 1) // max_per_row + 1
         canvas_width = 6 + columns * 512
         canvas_height = 1080 * rows
-        image = _load_background(canvas_width, canvas_height, rows=rows)
+        image = _load_background(canvas_width, canvas_height)
         for index, card in enumerate(season_cards):
             row = index // max_per_row
             col = index % max_per_row
             image.paste(card, (6 + col * 512, 40 + row * 1080), card)
     else:
-        image = _load_background(518, 1080, rows=1)
-        draw = ImageDraw.Draw(image)
+        image = _load_background(518, 1080)
+        draw = _new_draw(image)
         fonts = _load_fonts()
-        draw.rounded_rectangle((40, 160, 478, 920), radius=32, fill=(255, 255, 255, 160))
-        draw.text((115, 390), "NO HISTORY", font=fonts["font_en_large"], fill=(255, 255, 255, 255))
-        draw.text((120, 520), "未找到历史段位数据", font=fonts["font_cn"], fill=(255, 255, 255, 255))
+        draw.rounded_rectangle((40, 160, 478, 920), radius=RADIUS_CARD + 4, fill=C.SURFACE, outline=C.STROKE, width=1)
+        draw.text((259, 440), "NO HISTORY", font=fonts["font_en_large"], fill=C.INK, anchor="mm")
+        draw.text((259, 540), "未找到历史段位数据", font=fonts["font_cn"], fill=C.MUTED, anchor="mm")
 
     canvas = _decorate_with_header(image, player_name=player_name, subtitle=subtitle, risk_status=risk_status)
     output = BytesIO()
@@ -143,13 +155,21 @@ def render_rank_history(
     return RenderedImage(content=output.getvalue())
 
 
-def _render_season_card(item: Dict[str, Any], config: Dict[str, Any]) -> Any:
-    from PIL import Image, ImageDraw
+def _new_draw(image: Any) -> Any:
+    return SmoothDraw(
+        image,
+        "RGBA",
+        numeric_font_path=RESOURCE_DIR / "GrotaRoundedExtraBold.otf",
+        latin_font_path=RESOURCE_DIR / "en2.ttf",
+    )
 
-    rect = Image.new("RGBA", (500, 1000), (27, 36, 49, 240))
-    draw = ImageDraw.Draw(rect)
+
+def _render_season_card(item: Dict[str, Any], config: Dict[str, Any]) -> Any:
+    from PIL import Image
+
+    rect = Image.new("RGBA", (CARD_W, CARD_H), (*C.SURFACE[:3], 255))
+    draw = _new_draw(rect)
     fonts = _load_fonts()
-    draw.rectangle((10, 10, 490, 990), fill=(255, 255, 255, 20))
 
     season = int(item.get("season") or 0)
     sport_payload = item.get("sport_payload")
@@ -158,7 +178,7 @@ def _render_season_card(item: Dict[str, Any], config: Dict[str, Any]) -> Any:
     fight_data = payload_data(fight_payload)
 
     _paste_season_banner(rect, season)
-    draw.text((15, 190), f"SEASON {season}", font=fonts["font_season_title"], fill=(255, 255, 255, 255))
+    draw.text((20, 184), f"SEASON {season}", font=fonts["font_season_title"], fill=C.INK)
     _draw_season_desc(draw, config, season, fonts)
 
     if sport_payload and sport_payload_has_content(sport_payload):
@@ -171,7 +191,7 @@ def _render_season_card(item: Dict[str, Any], config: Dict[str, Any]) -> Any:
             fonts,
         )
     else:
-        _draw_empty_mode_block(rect, draw, title="COMPETITIVE", top=460, fonts=fonts)
+        _draw_empty_mode_block(rect, draw, title="COMPETITIVE", top=COMPETITIVE_TOP, fonts=fonts)
         fallback_heroes = [
             str(hero.get("heroGuid") or "")
             for hero in list(fight_data.get("heroUseSummaryList") or [])
@@ -182,36 +202,47 @@ def _render_season_card(item: Dict[str, Any], config: Dict[str, Any]) -> Any:
     if fight_payload and fight_payload_has_content(fight_payload):
         _draw_stadium_block(rect, draw, fight_data, fonts)
     else:
-        _draw_empty_mode_block(rect, draw, title="STADIUM", top=720, fonts=fonts)
+        _draw_empty_mode_block(rect, draw, title="STADIUM", top=STADIUM_TOP, fonts=fonts)
 
+    draw.rounded_rectangle((0, 0, CARD_W - 1, CARD_H - 1), radius=RADIUS_CARD + 4, outline=C.STROKE, width=1)
+    rect.putalpha(smooth_mask(CARD_W, CARD_H, RADIUS_CARD + 4))
     return rect
 
 
 def _draw_competitive_block(rect: Any, draw: Any, sport_data: Dict[str, Any], fonts: Dict[str, Any]) -> None:
     _draw_rank_block(rect, draw, sport_data.get("guideCountData") or [],
-                     title="竞技比赛", icon="comp.png", top=460, prefix="", fonts=fonts)
+                     title="竞技比赛", icon="comp.png", top=COMPETITIVE_TOP, prefix="", fonts=fonts)
 
 
 def _draw_stadium_block(rect: Any, draw: Any, fight_data: Dict[str, Any], fonts: Dict[str, Any]) -> None:
     _draw_rank_block(rect, draw, fight_data.get("roleTypeCountData") or [],
-                     title="角斗领域", icon="fight.png", top=720, prefix="c", fonts=fonts)
+                     title="角斗领域", icon="fight.png", top=STADIUM_TOP, prefix="c", fonts=fonts)
 
 
 def _draw_rank_block(rect: Any, draw: Any, rows: Sequence[Dict[str, Any]], *,
                      title: str, icon: str, top: int, prefix: str, fonts: Dict[str, Any]) -> None:
+    _draw_mode_panel(draw, top)
     _paste_mode_icon(rect, icon, (24, top), (32, 32))
-    draw.text((66, top + 5), title, font=fonts["font_cn_small"], fill="white")
+    draw.text((66, top + 16), title, font=fonts["font_cn_title"], fill=C.INK, anchor="lm")
     for x, label in ((28, "职责"), (186, "当前"), (310, "最高"), (432, "胜 / 场")):
         draw.text((x, top + 45), label, font=fonts["font_cn_small_ex"],
-                  fill=(180, 190, 205), anchor="mt" if x > 28 else "lt")
-    role_rows = sorted((row for row in rows if isinstance(row, dict)),
-                       key=lambda row: ROLE_ORDER.get(_normalize_role_type(row.get("roleType")), 99))
-    for index, row in enumerate(role_rows[:4]):
+                  fill=C.MUTED, anchor="mt" if x > 28 else "lt")
+    tracks = {}
+    for row in rows:
+        if isinstance(row, dict):
+            queue, role = rank_card_track(row, "stadium" if prefix else "preset")
+            if queue and role in ROLE_ORDER:
+                tracks[role] = {**row, "roleType": role}
+    for index, row in enumerate(tracks[key] for key in ROLE_ORDER if key in tracks):
         y = top + 72 + index * 43
         if index:
-            draw.line((24, y - 4, 476, y - 4), fill=(255, 255, 255, 28))
+            draw.line((24, y - 4, 476, y - 4), fill=C.HAIRLINE, width=1)
         _draw_role_row(rect, draw, row=row, top_y=y, label_y=y + 8,
                        mode_prefix=prefix, fonts=fonts)
+
+
+def _draw_mode_panel(draw: Any, top: int) -> None:
+    draw.rounded_rectangle((12, top - 8, CARD_W - 13, top + 246), radius=RADIUS_TILE, fill=C.SURFACE_SUNKEN)
 
 
 def _draw_role_row(
@@ -230,7 +261,7 @@ def _draw_role_row(
     if role_icon is not None:
         rect.paste(role_icon, (28, top_y + 4), role_icon)
         label_x = 64
-    draw.text((label_x, label_y), ROLE_LABELS.get(role_type, role_type.upper()), font=fonts["font_cn_small_ex"], fill=(255, 255, 255, 255))
+    draw.text((label_x, label_y), ROLE_LABELS.get(role_type, role_type.upper()), font=fonts["font_cn_small_ex"], fill=C.INK)
     last_rank_info = row.get("lastRankInfo") if isinstance(row.get("lastRankInfo"), dict) else {}
     max_rank_info = row.get("maxRankInfo") if isinstance(row.get("maxRankInfo"), dict) else {}
     _paste_rank_bar(rect, draw, last_rank_info, x=130, y=top_y, prefix=mode_prefix, fonts=fonts)
@@ -239,7 +270,7 @@ def _draw_role_row(
     match_sum = _safe_int(row.get("matchSum"))
     win_rate = _safe_float(row.get("winRate"))
     win_sum = int(match_sum * win_rate / 100) if match_sum > 0 else 0
-    draw.text((432, label_y), f"{win_sum} / {match_sum}", font=fonts["font_cn_small_ex"], fill="white", anchor="mt")
+    draw.text((432, label_y), f"{win_sum} / {match_sum}", font=fonts["font_cn_small_ex"], fill=C.TEXT, anchor="mt")
 
 
 def _paste_rank_bar(
@@ -254,9 +285,13 @@ def _paste_rank_bar(
 ) -> None:
     score = _safe_int(get_rank_score(rank_info))
     tier = _safe_int(get_rank_sub_tier(rank_info))
-    rank_level = raw_rank_score_to_icon_level(score) if prefix else rank_info_to_icon_level(rank_info)
+    if prefix:
+        rank_level, label = stadium_rank_info(rank_info)
+        tier = int(label[-1]) if label[-1].isdigit() else 0
+    else:
+        rank_level = rank_info_to_icon_level(rank_info)
     if score <= 0 and rank_level <= 0:
-        draw.text((x + 57, y + 10), "未定级", font=fonts["font_cn_small_ex"], fill=(180, 190, 205), anchor="mt")
+        draw.text((x + 57, y + 10), "未定级", font=fonts["font_cn_small_ex"], fill=C.FAINT, anchor="mt")
         return
 
     asset = RANK_FLAT_DIR / f"{prefix}{rank_level}.png"
@@ -267,8 +302,8 @@ def _paste_rank_bar(
         rank_image = rank_image.resize((115, 37), Image.Resampling.LANCZOS)
         rect.paste(rank_image, (x, y), rank_image)
     else:
-        draw.rounded_rectangle((x, y, x + 115, y + 37), radius=6, fill=(155, 160, 168))
-    draw.text((x + 75, y + 5), str(tier), font=fonts["font_num"], fill=(0, 0, 0, 255))
+        draw.rounded_rectangle((x, y, x + 115, y + 37), radius=6, fill=C.MUTED)
+    draw.text((x + 83, y + 18), str(tier) if tier else "", font=fonts["font_num"], fill=RANK_TEXT, anchor="mm")
 
 
 def _draw_top_heroes(
@@ -278,6 +313,8 @@ def _draw_top_heroes(
     hero_guids: Sequence[str],
     fonts: Dict[str, Any],
 ) -> None:
+    from PIL import Image, ImageOps
+
     display_count = 0
     for hero_guid in hero_guids:
         hero_guid_text = str(hero_guid or "").strip()
@@ -287,17 +324,16 @@ def _draw_top_heroes(
         if not hero_info:
             continue
         hero_name = str(hero_info.get("name") or hero_guid_text)
-        ring_color = _hero_ring_color(config, hero_name)
+        ring_color = mix(C.INK, _hero_ring_color(config, hero_name), .22)
         icon = _load_remote_asset_image(str(hero_info.get("icon") or ""), category="heroes")
         if icon is None:
             continue
-        icon = crop_to_circle(icon, 15, ring_color).resize((128, 128))
         x = display_count * 155 + 30
-        y = 300
-        rect.paste(icon, (x, y), icon)
-
-        text_width = _measure_text_width(draw, hero_name, fonts["font_cn_small"])
-        draw.text(((x + (128 - text_width) / 2), y + 133), hero_name, font=fonts["font_cn_small"], fill=(255, 255, 255, 255))
+        y = HERO_TOP
+        portrait = ImageOps.fit(icon, (128, 128), method=Image.LANCZOS)
+        rect.paste(portrait, (x, y), smooth_mask(128, 128, 64))
+        draw.ellipse((x - 1, y - 1, x + 128, y + 128), outline=ring_color, width=6)
+        draw.text((x + 64, y + 145), hero_name, font=fonts["font_cn_small"], fill=C.INK, anchor="mm")
         display_count += 1
         if display_count >= 3:
             break
@@ -306,12 +342,10 @@ def _draw_top_heroes(
 def _draw_empty_mode_block(rect: Any, draw: Any, *, title: str, top: int, fonts: Dict[str, Any]) -> None:
     icon_name = "comp.png" if title == "COMPETITIVE" else "fight.png"
     label = "竞技比赛" if title == "COMPETITIVE" else "角斗领域"
+    _draw_mode_panel(draw, top)
     _paste_mode_icon(rect, icon_name, (24, top), (32, 32))
-    draw.text((66, top + 5), label, font=fonts["font_cn_small"], fill="white")
-    draw.rounded_rectangle((24, top + 53, 476, top + 229), radius=12,
-                           fill=(255, 255, 255, 12))
-    draw.text((250, top + 132), "无赛季数据", font=fonts["font_cn_small"],
-              fill=(180, 190, 205), anchor="mm")
+    draw.text((66, top + 16), label, font=fonts["font_cn_title"], fill=C.INK, anchor="lm")
+    draw.text((250, top + 132), "无赛季数据", font=fonts["font_cn_small"], fill=C.FAINT, anchor="mm")
 
 
 def _draw_season_desc(draw: Any, config: Dict[str, Any], season: int, fonts: Dict[str, Any]) -> None:
@@ -324,24 +358,93 @@ def _draw_season_desc(draw: Any, config: Dict[str, Any], season: int, fonts: Dic
     parts = [part for part in (desc, f"{start}-{end}" if start or end else "") if part]
     if parts:
         text = " ".join(parts)
-        while text and _measure_text_width(draw, text, fonts["font_cn_small_ex"]) > 470:
+        while text and _measure_text_width(draw, text, fonts["font_cn_small_ex"]) > 460:
             text = text[:-2] + "…"
-        draw.text((15, 270), text, font=fonts["font_cn_small_ex"], fill=(180, 190, 205))
+        draw.text((22, 262), text, font=fonts["font_cn_small_ex"], fill=C.MUTED)
+
+
+def _find_season_banner_path(season):
+    for directory in (SEASON_LOGO_DIR, QUERY_TOOL_ASSET_DIR / "season_banners"):
+        for suffix in (".png", ".jpg", ".webp", ".jpeg"):
+            path = directory / f"s{season}{suffix}"
+            if path.is_file():
+                return path
+    return SEASON_LOGO_DIR / f"s{season}.png"
+
+
+_banner_checked_at = {}
+
+
+async def ensure_season_banners(seasons):
+    import html
+    import re
+    import time
+    import httpx
+    from PIL import Image
+
+    now = time.monotonic()
+    missing = {
+        season for item in seasons
+        if (season := int(item.get("season") or 0)) > 0
+        and not _find_season_banner_path(season).exists()
+        and now - _banner_checked_at.get(season, -3600) >= 3600
+    }
+    if not missing:
+        return
+    _banner_checked_at.update(dict.fromkeys(missing, now))
+    try:
+        async with httpx.AsyncClient(timeout=8, follow_redirects=True) as client:
+            response = await client.get("https://overwatch.blizzard.com/en-us/news/")
+            response.raise_for_status()
+            candidates = {}
+            for card in re.findall(r'<a\b[^>]*>.*?</a>', response.text, re.S):
+                title_match = re.search(r'<h[1-6][^>]*>(.*?)</h[1-6]>', card, re.S)
+                image_match = re.search(r'<blz-image[^>]*src="([^"]+)"', card)
+                date_match = re.search(r'timestamp="(\d{4})', card)
+                if not title_match or not image_match or not date_match:
+                    continue
+                title = html.unescape(re.sub('<[^>]+>', '', title_match[1]))
+                number = re.search(r'\bSeason\s+(\d+)\b', title, re.I)
+                if not number or re.search(r'mid.?cycle|mid.?season|director|recall|trailer|trials', title, re.I):
+                    continue
+                year, season = int(date_match[1]), int(number[1])
+                # 2026 restarted public season numbering; Dashen continues at 21.
+                if year == 2026 and re.search(r'reign of talon|\boverwatch\s+season\b', title, re.I):
+                    season += 20
+                elif year >= 2026:
+                    continue
+                if season in missing:
+                    candidates.setdefault(season, html.unescape(image_match[1]))
+            directory = QUERY_TOOL_ASSET_DIR / "season_banners"
+            for season, url in candidates.items():
+                try:
+                    response = await client.get(url)
+                    response.raise_for_status()
+                    with Image.open(BytesIO(response.content)) as source:
+                        source.load()
+                        banner = source.convert("RGB")
+                        banner.thumbnail((1200, 800))
+                    directory.mkdir(parents=True, exist_ok=True)
+                    path = directory / f"s{season}.jpg"
+                    temporary = path.with_suffix(".tmp")
+                    banner.save(temporary, format="JPEG", quality=85)
+                    temporary.replace(path)
+                except (httpx.HTTPError, OSError, ValueError):
+                    logging.getLogger("overstats").debug("Season %s banner download failed", season, extra={"file_only": True})
+    except (httpx.HTTPError, OSError, ValueError):
+        logging.getLogger("overstats").debug("Season news fetch failed", extra={"file_only": True})
 
 
 def _paste_season_banner(rect: Any, season: int) -> None:
     from PIL import Image, ImageDraw
 
     # Keep every season card aligned even when its artwork is unavailable.
-    ImageDraw.Draw(rect).rectangle((10, 10, 489, 179), fill=(105, 110, 118, 255))
-    banner_path = _find_season_banner_path(season)
-    if banner_path is None:
-        return
-    banner = _load_local_rgba(banner_path)
+    ImageDraw.Draw(rect).rectangle((0, 0, CARD_W - 1, BANNER_H - 1), fill=(*C.SURFACE_RAISED[:3], 255))
+    banner = _load_local_rgba(_find_season_banner_path(season))
     if banner is None:
         return
-    target_width = 480
-    max_height = 170
+    target_width = CARD_W
+    max_height = BANNER_H
     width, height = banner.size
     if width <= 0 or height <= 0:
         return
@@ -351,15 +454,7 @@ def _paste_season_banner(rect: Any, season: int) -> None:
     if new_height > max_height:
         top = (new_height - max_height) // 2
         banner = banner.crop((0, top, target_width, top + max_height))
-    rect.paste(banner, (10, 10), banner)
-
-
-def _find_season_banner_path(season: int) -> Path | None:
-    for suffix in SEASON_BANNER_SUFFIXES:
-        candidate = SEASON_LOGO_DIR / f"s{season}{suffix}"
-        if candidate.is_file():
-            return candidate
-    return None
+    rect.paste(banner, (0, 0), banner)
 
 
 def _paste_mode_icon(rect: Any, filename: str, position: tuple[int, int], size: tuple[int, int]) -> None:
@@ -388,16 +483,20 @@ def _load_role_icon(role_type: Any, *, size: tuple[int, int]) -> Any:
     icon = _load_local_rgba(RESOURCE_DIR / filename)
     if icon is None:
         return None
+    if C.ROLE_ICON:
+        inked = Image.new("RGBA", icon.size, (*C.ROLE_ICON, 255))
+        inked.putalpha(icon.getchannel("A"))
+        icon = inked
     return icon.resize(size, Image.LANCZOS)
 
 
 def _decorate_with_header(base_image: Any, *, player_name: str, subtitle: str, risk_status: Any = None) -> Any:
-    from PIL import Image, ImageDraw
+    from PIL import Image
 
     header_height = 88
-    canvas = Image.new("RGBA", (base_image.width, base_image.height + header_height), (18, 22, 30, 255))
+    canvas = Image.new("RGBA", (base_image.width, base_image.height + header_height), (*C.SCRIM, 255))
     canvas.paste(base_image, (0, header_height), base_image)
-    draw = ImageDraw.Draw(canvas)
+    draw = _new_draw(canvas)
     fonts = _load_fonts()
 
     raw_name = str(player_name or "").strip()
@@ -412,8 +511,9 @@ def _decorate_with_header(base_image: Any, *, player_name: str, subtitle: str, r
         sub_parts.append(str(subtitle).strip())
 
     name_text = display_name.upper() if display_name.isascii() else display_name
-    draw.text((24, 12), name_text, font=fonts["font_player_name"], fill=(255, 255, 255, 255))
-    name_width = _measure_text_width(draw, name_text, fonts["font_player_name"])
+    name_font = fonts["font_player_name"] if not name_text.isascii() else fonts["font_en_name"]
+    draw.text((24, 32), name_text, font=name_font, fill=C.INK, anchor="lm")
+    name_width = _measure_text_width(draw, name_text, name_font)
     draw_risk_status_badge(
         draw,
         24 + name_width + 14,
@@ -425,43 +525,25 @@ def _decorate_with_header(base_image: Any, *, player_name: str, subtitle: str, r
         max_width=max(0, canvas.width - 24 - name_width - 28),
     )
     if sub_parts:
-        draw.text((24, 54), " · ".join(sub_parts), font=fonts["font_cn_small_ex"], fill=(180, 185, 195, 255))
-    draw.line([(0, header_height - 1), (canvas.width, header_height - 1)], fill=(55, 61, 74, 255), width=1)
+        draw.text((24, 66), " · ".join(sub_parts), font=fonts["font_cn_small_ex"], fill=C.MUTED, anchor="lm")
+    draw.line((0, header_height - 1, canvas.width, header_height - 1), fill=C.STROKE, width=1)
     return canvas
 
 
-def _load_background(width: int, height: int, *, rows: int) -> Any:
+def _load_background(width: int, height: int) -> Any:
     from PIL import Image
 
-    map_background = build_random_map_background(
-        (width, height),
-        blur_radius=18,
-        overlay=(17, 26, 43, 138),
-        brightness=0.8,
-        color=0.9,
+    size = (width, height)
+    background = build_random_map_background(
+        size,
+        blur_radius=50,
+        overlay=C.PAGE_OVERLAY,
+        brightness=C.PAGE_BRIGHTNESS,
+        color=C.PAGE_COLOR,
     )
-    if map_background is not None:
-        return map_background
-
-    background = _load_local_rgba(SEASON_LOGO_DIR / "bg.png")
     if background is None:
-        alternate_bg = Path(__file__).resolve().parents[3] / "res" / "season_logo" / "bg.png"
-        background = _load_local_rgba(alternate_bg)
-    if background is None:
-        return Image.new("RGBA", (width, height), (24, 34, 56, 255))
-
-    if rows == 1 and background.width >= width and background.height >= height:
-        return background.crop((0, 0, width, height))
-
-    canvas = Image.new("RGBA", (width, height))
-    row_background = background
-    if background.width < width:
-        row_background = background.resize((width, background.height), Image.LANCZOS)
-
-    for row in range(rows):
-        crop = row_background.crop((0, 0, width, min(1080, row_background.height)))
-        canvas.paste(crop, (0, row * 1080))
-    return canvas
+        return Image.new("RGBA", size, (*C.SCRIM, 255))
+    return Image.alpha_composite(background, vertical_scrim(size, 0, C.PAGE_FADE))
 
 
 def _load_remote_asset_image(url: str, *, category: str) -> Any:
@@ -503,7 +585,7 @@ def _load_ow_config() -> Dict[str, Any]:
     try:
         return load_query_tool()
     except Exception as exc:
-        print(f"[overstats] failed to load query_tool config for rank history render: {exc}")
+        logging.getLogger("overstats").error("failed to load query_tool config for rank history render", exc_info=exc, extra={"file_only": True})
         return {}
 
 
@@ -562,30 +644,38 @@ def _load_local_rgba(path: Path) -> Any:
         return None
 
 
-def _font_resource(name: str, size: int, *, fallback: str | None = None) -> Any:
-    return load_font(size, name=name, fallback=fallback)
+def _ui_font(size: int, *, bold: bool = False) -> Any:
+    key = ("ui", int(size), bool(bold))
+    font = _FONT_CACHE.get(key)
+    if font is None:
+        font = load_font(int(size), name="simhei.ttf", fallback="GrotaRoundedExtraBold.otf", prefer_cjk=True, bold=bold)
+        if bold and Path(getattr(font, "path", "")).name.lower() == "simhei.ttf":
+            font.emulate_bold = True
+        _FONT_CACHE[key] = font
+    return font
 
 
-def _font_chinese(size: int) -> Any:
-    return load_font(
-        size,
-        name="simhei.ttf",
-        fallback="GrotaRoundedExtraBold.otf",
-        prefer_cjk=True,
-    )
+def _display_font(size: int) -> Any:
+    key = ("display", int(size))
+    font = _FONT_CACHE.get(key)
+    if font is None:
+        font = load_font(int(size), name="bignoodletoooblique.ttf", fallback="BigNoodleToo.ttf")
+        font.keep_face = True
+        _FONT_CACHE[key] = font
+    return font
 
 
 def _load_fonts() -> Dict[str, Any]:
     return {
-        "font_en_header": _font_resource("bignoodletoooblique.ttf", 32, fallback="BigNoodleToo.ttf"),
-        "font_en_large": _font_resource("bignoodletoooblique.ttf", 80, fallback="BigNoodleToo.ttf"),
-        "font_player_name": _font_chinese(32),
-        "font_season_title": _font_resource("bignoodletoooblique.ttf", 80, fallback="BigNoodleToo.ttf"),
-        "font_en_small2": _font_resource("BigNoodleToo.ttf", 30, fallback="en2.ttf"),
-        "font_cn": _font_chinese(40),
-        "font_cn_small": _font_chinese(25),
-        "font_cn_small_ex": _font_chinese(18),
-        "font_num": _font_resource("GrotaRoundedExtraBold.otf", 23, fallback="en.ttf"),
+        "font_en_large": _display_font(80),
+        "font_en_name": _display_font(46),
+        "font_player_name": _ui_font(32, bold=True),
+        "font_season_title": _display_font(80),
+        "font_cn": _ui_font(30),
+        "font_cn_title": _ui_font(25, bold=True),
+        "font_cn_small": _ui_font(25),
+        "font_cn_small_ex": _ui_font(18),
+        "font_num": _ui_font(23, bold=True),
     }
 
 
@@ -596,29 +686,3 @@ def hex_to_rgba(hex_color: str) -> tuple[int, int, int, int]:
     if len(text) == 8:
         return (int(text[0:2], 16), int(text[2:4], 16), int(text[4:6], 16), int(text[6:8], 16))
     return (128, 128, 128, 255)
-
-
-def crop_to_circle(
-    image: Any,
-    ring_width: int = 5,
-    ring_color: tuple[int, int, int, int] = (255, 0, 0, 255),
-) -> Any:
-    from PIL import Image, ImageDraw
-
-    rgba = image.convert("RGBA")
-    width, height = rgba.size
-    size = min(width, height)
-    cropped = rgba.crop(((width - size) // 2, (height - size) // 2, (width + size) // 2, (height + size) // 2))
-
-    mask = Image.new("L", (size, size), 0)
-    draw = ImageDraw.Draw(mask)
-    draw.ellipse((0, 0, size, size), fill=255)
-    cropped.putalpha(mask)
-
-    ring_size = size + 2 * ring_width
-    ring_image = Image.new("RGBA", (ring_size, ring_size), (0, 0, 0, 0))
-    ring_draw = ImageDraw.Draw(ring_image)
-    ring_draw.ellipse((0, 0, ring_size, ring_size), fill=ring_color)
-    ring_draw.ellipse((ring_width, ring_width, ring_size - ring_width, ring_size - ring_width), fill=(0, 0, 0, 0))
-    ring_image.paste(cropped, (ring_width, ring_width), cropped)
-    return ring_image
